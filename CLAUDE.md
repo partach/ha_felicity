@@ -221,7 +221,7 @@ this rule exists to prevent — don't.
 
 ### Before Concluding Any Work
 
-- Run `python -m pytest tests/` (must stay green; currently **1067**: 1064 pass + 3 documented skips; ~2.5 min serial, most of it the replays; `-n auto` ~40 s) — the whole
+- Run `python -m pytest tests/` (must stay green; currently **1068**: 1065 pass + 3 documented skips; ~2.5 min serial, most of it the replays; `-n auto` ~40 s) — the whole
   directory, not just `test_ems.py`.  A broken harness once stopped
   `test_coordinator.py` collecting entirely while the rest still said "passed";
   `tests/test_harness_integrity.py` now guards against that, but only if you run it.
@@ -1101,6 +1101,16 @@ and `tests/test_model_coverage.py` fails if any supported model is missing from
 exactly one control path, from `MODEL_REGISTRY`, from `INVERTER_MAX_POWER_KW`, or
 lacks the registers its own control path writes.  (Verified by removing IVGM from
 `ECO_TIMEOFUSE_MODELS`: two tests fail.)
+
+**The maintainer's own IVGM-20K is on the bench (8 Dec 2026) — hardware work
+in progress.**  Rules for it (maintainer): read-only first; enum values are
+confirmed by changing them in the Felicity app while the raw words are read;
+no register write until what the register does is confirmed, then one at a
+time; every finding becomes a test with the raw words and an entry in
+`docs/IVGM_SUPPORT_GAPS.md` (item 5c holds the first dump).  First dump: no
+battery / PV / load connected, so NO telemetry scale was checked; setpoints
+20000 W = nameplate, SubTypeID 1062, the inverter clock unset (2023), grid
+frequency reading 40.0 Hz unexplained.
 
 ### IVAM6048P1G1 — MONITOR-ONLY (Oct 2026)
 
@@ -4303,7 +4313,7 @@ in the solver (loads as decision variables, not just overlays).
 
 ## Testing
 
-Tests are in `tests/` (**1067 tests**: 1064 pass, 3 skip — the card-contract exemptions for the two monitor-only models; 1,379 of the former total were `test_planner.py`, removed with the exact planner). `test_ems.py` (307) imports `ems.py` directly — bypassing HA dependencies — and tests the pure scheduling functions. `test_coordinator.py` and `test_select.py` load their HA-dependent modules against the stubs in `tests/conftest.py`. Install with `pip install -r requirements-test.txt`; **Home Assistant is deliberately NOT a test dependency**.
+Tests are in `tests/` (**1068 tests**: 1065 pass, 3 skip — the card-contract exemptions for the two monitor-only models; 1,379 of the former total were `test_planner.py`, removed with the exact planner). `test_ems.py` (307) imports `ems.py` directly — bypassing HA dependencies — and tests the pure scheduling functions. `test_coordinator.py` and `test_select.py` load their HA-dependent modules against the stubs in `tests/conftest.py`. Install with `pip install -r requirements-test.txt`; **Home Assistant is deliberately NOT a test dependency**.
 
 ```bash
 # Run all tests
@@ -4453,7 +4463,7 @@ the free Actions minutes ran out).**  Both workflows (`ci.yml`,
   merges untested.  `manifest.json` is deliberately NOT ignored
   (`test_milp_solver_install` reads it; hassfest checks it).
 CI also caches pip, installs once, runs pytest with **`-n auto`**
-(pytest-xdist, in `requirements-test.txt`: same 1064 + 3, ~2.5 min → ~40 s on
+(pytest-xdist, in `requirements-test.txt`: same 1065 + 3, ~2.5 min → ~40 s on
 four cores), and has no setup-node step (the runner ships Node; there is no
 package.json).  A docs-only PR gets no CI run — if branch protection ever
 requires these checks, such a PR waits for them.

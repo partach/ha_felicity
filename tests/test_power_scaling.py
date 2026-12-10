@@ -319,6 +319,39 @@ def test_the_ivgm_ten_dump_fits_the_three_phase_map():
         assert _watts(10000, regs[key]) / 1000.0 == 10.0, key
 
 
+def test_the_ivgm_twenty_bench_dump_setpoints_and_temperatures():
+    """The maintainer's IVGM-20KLP3G1 on the bench (1.4.0, 8 Dec 2026, HA
+    diagnostics; 438 addresses read, 37 not read because the 25 s budget ran
+    out, none refused).  No battery, PV or load was connected and every current
+    and power word read 0, so this dump says NOTHING about the telemetry power,
+    current or battery scales.  What its raw words do settle on a 20K:
+
+    * grid_peak_shaving_power (0x2149) = max_sell_power (0x2147) = 20000: a
+      setpoint default equal to the 20 kW nameplate, as 15000 was on the 15K
+      and 10000 on the 10K -- watts;
+    * ECO1..6_Power = 10000 and gen_input_rate_power = 10000: 10 kW as watts,
+      100 kW as 0.01 kW on a 20 kW inverter;
+    * boost / inverter / environment temperature raw 206 / 203 / 237 in a room:
+      20.6 / 20.3 / 23.7 degC at /10.
+    """
+    model = const.INVERTER_MODEL_IVGM_TWENTY
+    regs = _registers(model)
+    rating = const.INVERTER_MAX_POWER_KW[model]
+    assert rating == 20
+
+    for key in ("grid_peak_shaving_power", "max_sell_power"):
+        assert _watts(20000, regs[key]) / 1000.0 == 20.0, key
+    for key in [f"econ_rule_{n}_power" for n in range(1, 7)] + ["gen_input_rate_power"]:
+        assert _watts(10000, regs[key]) / 1000.0 == 10.0, key
+
+    for key, raw, celsius in (
+        ("boost_temperature", 206, 20.6),
+        ("inverter_temperature", 203, 20.3),
+        ("environment_temperature", 237, 23.7),
+    ):
+        assert _scale(raw, regs[key]["index"]) == pytest.approx(celsius), key
+
+
 def test_ivgm_telemetry_is_kilowatt_but_setpoints_are_watt():
     """The two model lists must disagree about the IVGM — that is the point.
 
