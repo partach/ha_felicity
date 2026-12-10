@@ -22,6 +22,7 @@ import dataclasses
 import importlib.util
 import math
 import os
+import re
 import sys
 import types
 
@@ -5038,6 +5039,27 @@ class TestScheduleReason:
             result = calculate_schedule(config, state)
             assert result.schedule_reason, f"Empty reason for mode={mode}"
 
+    @pytest.mark.parametrize("engine", ["greedy", "milp"] if _HAS_PULP else ["greedy"])
+    @pytest.mark.parametrize("mode", ["from_grid", "to_grid", "both"])
+    @pytest.mark.parametrize("soc", [20.0, 90.0])
+    def test_reason_repeats_neither_the_engine_nor_the_slot_counts(self, engine, mode, soc):
+        """The card shows the engine (badge) and the slot counts (stats row);
+        the reason line says why, and repeats neither (Dec 2026, maintainer:
+        "too much double info")."""
+        config = default_config(grid_mode=mode, scheduler_engine=engine,
+                                battery_capacity_kwh=20.0, battery_discharge_min_pct=10.0)
+        prices = [0.05] * 8 + [0.25] * 8 + [0.45] * 8
+        state = default_state(battery_soc_pct=soc, slot_prices_today=prices,
+                              slot_prices_tomorrow=prices, current_hour=0,
+                              current_minute=0, price_reference_eur_kwh=0.30)
+        result = calculate_schedule(config, state)
+        reason = result.schedule_reason
+        assert reason
+        assert "milp" not in reason.lower(), reason
+        # No count: "3 slots", "1+32 slot(s)", "1 slot".
+        assert not re.search(r"\d+\s*(\+\s*\d+\s*)?slot", reason), reason
+        assert not re.search(r"\b\d+\+\d+\b", reason), reason
+
 
 class TestFlexibleLoadConfig:
     """Tests for FlexibleLoadConfig helpers."""
@@ -5458,8 +5480,9 @@ class TestMILPScheduler:
         assert charges, "MILP should schedule charge slots to reach reserve"
         # Cheap slots are 0-5; charging should prefer those.
         assert all(i < 6 for i in charges), f"Expected cheap-slot charging, got {charges}"
-        assert "MILP" in result.schedule_reason
         assert result.scheduler_active == "milp"
+        # The engine is the card's badge; the reason says why, not which engine.
+        assert "MILP" not in result.schedule_reason
 
     def test_milp_arbitrage_both_mode(self):
         """MILP both: buy cheap + sell expensive when spread is profitable."""
@@ -5554,7 +5577,7 @@ class TestMILPScheduler:
             current_minute=0,
         )
         result = calculate_schedule(config, state)
-        assert "MILP" in result.schedule_reason
+        assert result.scheduler_active == "milp"
         assert result.tomorrow_scheduled_slots, \
             "MILP should produce tomorrow schedule when tomorrow prices exist"
         assert result.tomorrow_soc_trajectory, \
@@ -5592,8 +5615,8 @@ class TestMILPScheduler:
             current_minute=0,
         )
         result = calculate_schedule(config, state)
-        # Greedy still produces a schedule (no MILP reason string).
-        assert "MILP" not in result.schedule_reason
+        # Greedy still produces a schedule.
+        assert result.schedule_reason
         assert result.scheduler_active == "greedy_fallback"
         both = calculate_schedule(dataclasses.replace(config, grid_mode="both"), state)
         assert both.scheduler_active == "greedy_fallback"

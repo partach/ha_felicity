@@ -2498,23 +2498,23 @@ def _run_milp_or_none(
     n_sell = sum(1 for v in scheduled.values() if v == "discharge")
     tmr_charge = sum(1 for v in tomorrow_scheduled.values() if v == "charge")
     tmr_sell = sum(1 for v in tomorrow_scheduled.values() if v == "discharge")
+    # The WHY only: the card already shows the engine (its badge) and the
+    # slot counts (its stats row), so the reason repeats neither.
     parts = []
     if n_charge or tmr_charge:
-        parts.append(f"buying {n_charge}+{tmr_charge} slot(s)")
-    if n_sell or tmr_sell:
-        parts.append(f"selling {n_sell}+{tmr_sell} slot(s)")
-    if parts:
-        result.schedule_reason = f"MILP plan: {', '.join(parts)}"
         tmr_prices = state.slot_prices_tomorrow or []
         bought = charge_prices + [tmr_prices[i] for i, v in tomorrow_scheduled.items()
                                   if v == "charge" and i < len(tmr_prices)
                                   and tmr_prices[i] is not None]
         if store_bar > 0 and any(p <= store_bar for p in bought):
-            result.schedule_reason += (
-                f"; stores cheap energy for the coming days (this week's "
+            parts.append(
+                f"Storing cheap energy for the coming days (this week's "
                 f"average {state.price_reference_eur_kwh:.3f}/kWh)")
-    else:
-        result.schedule_reason = "MILP plan: no grid action needed"
+        else:
+            parts.append("Charging in the cheapest slots for the overnight need")
+    if n_sell or tmr_sell:
+        parts.append("Selling in the dearest slots")
+    result.schedule_reason = " · ".join(parts) if parts else "No grid action needed"
     return result
 
 
@@ -3084,13 +3084,9 @@ def _schedule_from_grid(
             # Nothing today, but the deficit is bought tomorrow (cheaper there).
             # "Reserve is met" would be wrong here — e.g. a battery below Min
             # SOC whose gap is bought back in tomorrow's cheapest slots.
-            soc_pct = (current_kwh / config.battery_capacity_kwh * 100
-                       if config.battery_capacity_kwh > 0 else 0)
-            top = max(p for _, p in tomorrow_slots)
             result.schedule_reason = (
-                f"Battery {soc_pct:.0f}% — nothing cheap enough today; charging "
-                f"{len(tomorrow_slots)} slot{'s' if len(tomorrow_slots) != 1 else ''} "
-                f"tomorrow (up to {top:.3f}/kWh) to cover {energy_deficit:.1f} kWh"
+                f"Nothing cheap enough today — charging tomorrow to cover "
+                f"{energy_deficit:.1f} kWh"
             )
         elif config.optimization_priority == "self_consumption":
             # Self-consumption targets max SOC, but only via slots cheap
@@ -3220,27 +3216,21 @@ def _schedule_from_grid(
     n_charge = len(selected)
     n_discharge = len(discharge_for_headroom)
     parts = []
+    # The WHY only: slot counts and the dearest charge price are on the
+    # card already (stats row, THRESHOLD).
     if n_charge:
-        max_price = max(s[1] for s in selected)
         stores = store_bar > 0 and any(s[1] <= store_bar for s in selected)
-        week = (f"store cheap energy for the coming days (this week's "
+        week = (f"storing cheap energy for the coming days (this week's "
                 f"average {state.price_reference_eur_kwh:.3f}/kWh)") if stores else ""
         if stores and deficit_kwh < 0.05:
-            parts.append(
-                f"Charging {n_charge} slot{'s' if n_charge != 1 else ''}"
-                f" (up to {max_price:.3f}/kWh) to {week}"
-            )
+            parts.append(week[0].upper() + week[1:])
         else:
             parts.append(
-                f"Charging {n_charge} slot{'s' if n_charge != 1 else ''}"
-                f" (up to {max_price:.3f}/kWh) to cover {deficit_kwh:.1f} kWh deficit"
-                + (f", and to {week}" if stores else "")
+                f"Charging to cover a {deficit_kwh:.1f} kWh shortfall"
+                + (f", and {week}" if stores else "")
             )
     if n_discharge:
-        parts.append(
-            f"Pre-discharging {n_discharge} slot{'s' if n_discharge != 1 else ''}"
-            " to make room for negative-price solar"
-        )
+        parts.append("Discharging first to make room for negative-price solar")
     result.schedule_reason = " · ".join(parts) if parts else ""
 
     return result
@@ -3351,13 +3341,11 @@ def _schedule_to_grid(
     if selected:
         result.price_threshold = min(s[1] for s in selected)
 
-    n_sell = len(selected)
     min_price = min(s[1] for s in selected)
     max_price = max(s[1] for s in selected)
     result.schedule_reason = (
-        f"Selling {n_sell} slot{'s' if n_sell != 1 else ''}"
+        f"Selling {sellable:.1f} kWh above the reserve"
         f" at {min_price:.3f}–{max_price:.3f}/kWh"
-        f" ({sellable:.1f} kWh above reserve)"
     )
 
     return result
@@ -3711,16 +3699,12 @@ def _build_both_reason(
         sell_min = min(s[1] for s in sell_selected)
         spread = sell_min - buy_max
         parts.append(
-            f"Buying {n_buy} slot{'s' if n_buy != 1 else ''}"
-            f" (up to {buy_max:.3f}), selling {n_sell}"
-            f" (from {sell_min:.3f}) — spread {spread:.3f}/kWh"
+            f"Buying up to {buy_max:.3f}, selling from {sell_min:.3f}"
+            f" — spread {spread:.3f}/kWh"
         )
     elif n_buy:
         buy_max = max(s[1] for s in charge_slots)
-        parts.append(
-            f"Charging {n_buy} slot{'s' if n_buy != 1 else ''}"
-            f" to cover {energy_deficit:.1f} kWh deficit"
-        )
+        parts.append(f"Charging to cover a {energy_deficit:.1f} kWh shortfall")
         if config.arbitrage_price_delta > 0 and not arbitrage_active:
             if prices_remaining:
                 spread = max(prices_remaining) - min(prices_remaining)
@@ -3746,9 +3730,7 @@ def _build_both_reason(
     elif n_sell:
         sell_min = min(s[1] for s in sell_selected)
         parts.append(
-            f"Selling {n_sell} slot{'s' if n_sell != 1 else ''}"
-            f" at {sell_min:.3f}+/kWh"
-            f" ({sellable:.1f} kWh above reserve)"
+            f"Selling {sellable:.1f} kWh above the reserve from {sell_min:.3f}/kWh"
         )
     else:
         if config.arbitrage_price_delta > 0 and prices_remaining:
@@ -3761,10 +3743,7 @@ def _build_both_reason(
             parts.append("No action needed — reserve met, no profitable trade")
 
     if n_headroom:
-        parts.append(
-            f"Pre-discharging {n_headroom} slot{'s' if n_headroom != 1 else ''}"
-            " for negative-price solar headroom"
-        )
+        parts.append("Discharging first to make room for negative-price solar")
 
     return " · ".join(parts)
 

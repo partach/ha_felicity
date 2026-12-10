@@ -221,7 +221,7 @@ this rule exists to prevent — don't.
 
 ### Before Concluding Any Work
 
-- Run `python -m pytest tests/` (must stay green; currently **1067**: 1064 pass + 3 documented skips; ~2.5 min serial, most of it the replays; `-n auto` ~40 s) — the whole
+- Run `python -m pytest tests/` (must stay green; currently **1079**: 1076 pass + 3 documented skips; ~2.5 min serial, most of it the replays; `-n auto` ~40 s) — the whole
   directory, not just `test_ems.py`.  A broken harness once stopped
   `test_coordinator.py` collecting entirely while the rest still said "passed";
   `tests/test_harness_integrity.py` now guards against that, but only if you run it.
@@ -1901,11 +1901,26 @@ only.  The strategy preset was the sole clobbering path.
 ### Schedule Reason ("Why" Line)
 Below the chart, a one-line explanation of the current schedule decision
 is shown. Examples:
-- "Charging 3 slots (up to 0.120/kWh) to cover 4.2 kWh deficit"
+- "Charging to cover a 4.2 kWh shortfall"
+- "Storing cheap energy for the coming days (this week's average 0.478/kWh)"
 - "Not trading: spread 0.09 < your 0.20 minimum"
-- "Buying 2 slots (up to 0.08), selling 3 (from 0.28) — spread 0.200/kWh"
+- "Buying up to 0.080, selling from 0.280 — spread 0.200/kWh"
 - "Solar fills battery to 95% — no grid charging needed"
 - "EMS is off — select a strategy to start optimizing"
+
+**The reason says WHY, and repeats nothing the card already shows (Dec
+2026, maintainer: "too much double info").**  No engine name (the MILP badge
+says it — the MILP reasons used to start "MILP plan: buying 1+32 slot(s)"),
+no slot counts (the stats row has them) and no "up to <price>" for a plain
+charge (THRESHOLD shows the dearest charge price).  Prices stay where they
+explain a trade (the spread, a sell range).  Pinned by
+`test_reason_repeats_neither_the_engine_nor_the_slot_counts` (both engines,
+all three modes; restoring the old MILP prefix fails 6).
+
+**The stats row shows only what is happening** (`_renderStats`): no
+"0 sell", no "0/1 loads active"; charge, sell, planned kWh, overnight need
+and running loads each appear only when non-zero, and an empty row is not
+drawn.
 
 Backend populates `schedule_reason` on `ScheduleResult`. Exposed as
 `schedule_reason` attribute on the `schedule_status` sensor. The card
@@ -2100,15 +2115,17 @@ through `EMSConfig.ev_charge_strategy` → `_schedule_flexible_loads`.
 
 - Cyan strip at bottom of bars where loads are scheduled
 - "loads" entry in legend (only when loads configured)
-- "N/M loads active" stat in the stats row
+- "N/M loads on" (or "1 load on") in the stats row — only while a load runs
 - **Flexible Loads panel** (`_renderFlexLoads`, below the stats row, only
-  when loads configured): one row per load showing on/off state (dim when
-  off, cyan glow when on), the live power draw with a fill bar
+  when loads configured): **folded by default** like Advanced settings
+  (`_showLoads`, Dec 2026); the toggle line reads "Flexible loads", plus
+  "· X kW now" while a load runs.  Opened: a note that loads are shed only
+  when lowering battery power is not enough (battery first — see "Safe
+  power priority chain"), then one row per load showing on/off state (dim
+  when off, cyan glow when on), the live power draw with a fill bar
   (`active_power_kw / max_power_kw`), the EV charger's active current
   detail (`A · φ · V`), a `BOOST` chip during EV boost, and a colour-coded
-  shed-priority badge ("Sheds 1st/2nd/last").  Header shows total live kW.
-  Footer reminds that loads are shed only when lowering the battery power
-  is not enough (battery first — see "Safe power priority chain").
+  shed-priority badge ("Sheds 1st/2nd/last").
 - `flex_load_schedule`, `flex_load_states`, `flex_load_configs` in
   `schedule_status` attributes.  `flex_load_configs` entries carry
   `on`, `active_power_kw`, `max_power_kw`, `priority`, and (EV only)
@@ -4303,7 +4320,7 @@ in the solver (loads as decision variables, not just overlays).
 
 ## Testing
 
-Tests are in `tests/` (**1067 tests**: 1064 pass, 3 skip — the card-contract exemptions for the two monitor-only models; 1,379 of the former total were `test_planner.py`, removed with the exact planner). `test_ems.py` (307) imports `ems.py` directly — bypassing HA dependencies — and tests the pure scheduling functions. `test_coordinator.py` and `test_select.py` load their HA-dependent modules against the stubs in `tests/conftest.py`. Install with `pip install -r requirements-test.txt`; **Home Assistant is deliberately NOT a test dependency**.
+Tests are in `tests/` (**1079 tests**: 1076 pass, 3 skip — the card-contract exemptions for the two monitor-only models; 1,379 of the former total were `test_planner.py`, removed with the exact planner). `test_ems.py` (307) imports `ems.py` directly — bypassing HA dependencies — and tests the pure scheduling functions. `test_coordinator.py` and `test_select.py` load their HA-dependent modules against the stubs in `tests/conftest.py`. Install with `pip install -r requirements-test.txt`; **Home Assistant is deliberately NOT a test dependency**.
 
 ```bash
 # Run all tests
@@ -4453,7 +4470,7 @@ the free Actions minutes ran out).**  Both workflows (`ci.yml`,
   merges untested.  `manifest.json` is deliberately NOT ignored
   (`test_milp_solver_install` reads it; hassfest checks it).
 CI also caches pip, installs once, runs pytest with **`-n auto`**
-(pytest-xdist, in `requirements-test.txt`: same 1064 + 3, ~2.5 min → ~40 s on
+(pytest-xdist, in `requirements-test.txt`: same 1076 + 3, ~2.5 min → ~40 s on
 four cores), and has no setup-node step (the runner ships Node; there is no
 package.json).  A docs-only PR gets no CI run — if branch protection ever
 requires these checks, such a PR waits for them.

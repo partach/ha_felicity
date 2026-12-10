@@ -2,6 +2,17 @@
 
 ### [Unreleased]
 
+- **EMS card: shorter and to the point.** The stats row shows only what is
+  happening (no "0 sell", no "0/1 loads active"). The Flexible loads panel is
+  folded by default, like Advanced settings; its title line shows the live
+  power while a load runs. The explanation line below the strategy now says
+  why, without repeating what the card already shows: no engine name (the
+  MILP badge shows it), no slot counts (the stats row has them) and no
+  "up to" price for a plain charge (THRESHOLD shows it). For example "MILP
+  plan: buying 1+32 slot(s); stores cheap energy for the coming days (this
+  week's average 0.478/kWh)" is now "Storing cheap energy for the coming days
+  (this week's average 0.478/kWh)".
+
 - **IVGM-10KLP3G1 can be selected (provisional, issue #249).** It is the
   IVGM-15K/20K register map with a 10 kW rating. A diagnostics dump from one,
   read on the 15K profile, answered every register and confirmed the power
