@@ -279,7 +279,7 @@ Loads are scheduled as an overlay on the battery schedule — they activate duri
 
 The loads don't affect the battery schedule itself. They are additive consumption.
 
-In the EMS card, scheduled loads appear as a cyan strip at the bottom of the price bars. The stats row shows how many loads are active.
+In the EMS card, scheduled loads appear as a cyan strip at the bottom of the price bars. The stats row shows how many loads are running (only while one runs), and the folded **Flexible loads** panel opens to show each load.
 
 ### EV Boost Override
 
