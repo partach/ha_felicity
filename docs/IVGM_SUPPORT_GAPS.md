@@ -269,8 +269,9 @@ inference, but it is not proof of completeness. Still unverified:
 **To resolve:** read `Device TypeID` (0xF800) and `Device SubTypeID` (0xF801) on
 each model. The integration does not currently use them; they would be the
 cleanest way to *detect* the model rather than have the user pick it. **First
-data point:** the 15K reports TypeID **84**, SubTypeID **1052**. Two more models'
-values would be enough to build a detection table.
+data point:** the 15K reports TypeID **84**, SubTypeID **1052**. **Second (8 Dec
+2026, the maintainer's bench unit):** the 20K reports TypeID **84**, SubTypeID
+**1062**. The 8K and 10K are still missing.
 
 ## 5b. RESOLVED: three more scaling bugs the 15K dump exposed
 
@@ -294,6 +295,52 @@ Not gaps any more, recorded so the reasoning is not lost.
 **Still unexplained, low stakes:** `ATS Start Signal` read **65535**, which looks
 like an unsigned read of −1 (`index 0` where `3` may be right). Nobody depends on
 it; noted rather than guessed at.
+
+## 5c. The maintainer's 20K on the bench — first dump (8 Dec 2026)
+
+IVGM-20KLP3G1, integration 1.4.0, HA *Download diagnostics* (gateway port 8899,
+slave 1, Modbus TCP, register set basic, `grid_mode` off). 438 addresses read,
+none refused; **37 not read because the 25 s diagnostics budget ran out**
+(0x117C–0x118E parts, 0x11F9–0x11FC, 0x120A–0x1217 parts, 0x1225–0x122D,
+0xF810–0xF815) — a normal poll of the 74 groups took 19.7 s on this link, so a
+complete dump needs `tools/ivgm_dump.py`, which has no budget.
+
+**The bench had nothing flowing**: no battery (Bat1 0.0 V, SOC 0), no PV, no
+load, inverter output 0 V / 0 Hz, every current and power word 0. All five
+physics checks were skipped. **So this dump checks no telemetry power, current
+or battery scale on the 20K.** What its raw words do show:
+
+| Register | Raw | Reads as | Says |
+|---|---|---|---|
+| `grid_peak_shaving_power` 0x2149, `max_sell_power` 0x2147 | 20000 | 20.00 kW | setpoint default = nameplate, as on the 15K and 10K: watts |
+| `ECO1…6_Power`, `gen_input_rate_power` | 10000 | 10.00 kW | watts (100 kW as 0.01 kW) |
+| `max_pv_input_power` 0x2108 | 32000 | 32.0 kW | above the AC rating; plausible as a DC input limit, not checked |
+| boost / inverter / environment temperature | 206 / 203 / 237 | 20.6 / 20.3 / 23.7 °C | /10, in a room |
+| `lead_acid_tempe` 0x1147 | 65126 | −41.0 °C | no sensor fitted (assumed) |
+| grid A / B / C voltage | 2142 / 2393 / 2243 | 214.2 / 239.3 / 224.3 V | 0.1 V |
+| `grid_frequency` 0x116D | 4000 | **40.0 Hz** | NOT explained — see below |
+| `system_mode` 0x2144 | 1 | — | value only; meaning still item 0 |
+| `eco_timeofuse` 0x2207 | 1 | — | value only |
+| `ECO1…6_GridChargeEnable` / `GenChargeEnable` | 0 | — | value only |
+| `ECO_EffectiveWeek` 0x2208 | 127 | all days | |
+| ECO windows | as the 15K | 00–08, 08–12, 12–14, 14–18, 18–21, 21–00 | the factory default, then |
+| inverter clock 0x1105–0x1108 | 5895 / 4875 / 7215 / 3 | 2023‑07‑19 11:28:47, week 3 | **the clock is not set** (read on 2026‑12‑08). 19 July 2023 was a Wednesday, so week 3 = Wednesday (0 = Sunday or 1 = Monday — one reading cannot tell) |
+
+Open from this dump:
+
+- **40.0 Hz with 214 / 239 / 224 V on the grid port.** Either the bench source
+  really is 40 Hz (then the inverter stays disconnected: its connect window is
+  47–53 Hz, 0x21B2/0x21B3), or the register is not what the map says when the
+  inverter is not connected. Earlier dumps on a live grid read 50.0x Hz at the
+  same scale. Needs the bench source's own setting.
+- **The ECO time windows follow the inverter's clock**, which is 3.4 years
+  behind. Set it (Felicity app) before any ECO-rule test, or a rule "now" is not
+  now.
+- Every energy counter reads 0 (a unit that has never run); the plausibility
+  guard accepted the zeros as the starting point after its three polls.
+
+Pinned by `test_the_ivgm_twenty_bench_dump_setpoints_and_temperatures`
+(test_power_scaling).
 
 ## 6. Telemetry block is offset by one vs TREX‑5/10
 
@@ -349,7 +396,7 @@ enough: they show decoded numbers, which hide the scale being checked.
 
 1. [ ] Confirm `system_mode` and the enable enum values from the display (item 0).
 2. [~] Read 0xF800/0xF801 on each model; record the IDs here. *(15K: TypeID 84,
-       SubTypeID 1052 — need the 8K and 20K.)*
+       SubTypeID 1052; 20K: 84 / 1062 — need the 8K and 10K.)*
 3. [ ] Confirm the `ECO1_Power` **write** unit by setting a known power from the
        display and reading 0x220F back (item 1). Reads say watts; writes untested.
 4. [ ] Confirm 0x115A carries current on the 8K (item 4).

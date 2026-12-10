@@ -1102,6 +1102,16 @@ exactly one control path, from `MODEL_REGISTRY`, from `INVERTER_MAX_POWER_KW`, o
 lacks the registers its own control path writes.  (Verified by removing IVGM from
 `ECO_TIMEOFUSE_MODELS`: two tests fail.)
 
+**The maintainer's own IVGM-20K is on the bench (8 Dec 2026) — hardware work
+in progress.**  Rules for it (maintainer): read-only first; enum values are
+confirmed by changing them in the Felicity app while the raw words are read;
+no register write until what the register does is confirmed, then one at a
+time; every finding becomes a test with the raw words and an entry in
+`docs/IVGM_SUPPORT_GAPS.md` (item 5c holds the first dump).  First dump: no
+battery / PV / load connected, so NO telemetry scale was checked; setpoints
+20000 W = nameplate, SubTypeID 1062, the inverter clock unset (2023), grid
+frequency reading 40.0 Hz unexplained.
+
 ### IVAM6048P1G1 — MONITOR-ONLY (Oct 2026)
 
 Added from Felicity's *IVAM High-Frequency Inverter External Communication
