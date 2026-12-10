@@ -13,6 +13,7 @@ class FelicityEMSCard extends LitElement {
       _slotOverrides: { type: Object }, // manual slot overrides: { today: {idx: action}, tomorrow: {idx: action} }
       _pendingClick: { type: Object },  // first click for two-click override selection
       _showAdvanced: { type: Boolean }, // toggle for advanced controls
+      _showLoads: { type: Boolean },    // toggle for the flexible-loads panel
       _showPv: { type: Boolean },       // toggle the PV production overlay
     };
   }
@@ -30,6 +31,7 @@ class FelicityEMSCard extends LitElement {
     this._slotOverrides = { today: {}, tomorrow: {} };  // manual slot overrides
     this._pendingClick = null;     // { slotIdx, action, day } — first click of two-click selection
     this._showAdvanced = false;     // advanced controls hidden by default
+    this._showLoads = false;        // flexible-loads panel folded by default
     // PV overlay on by default; remember the user's choice across reloads.
     let pvPref = true;
     try { pvPref = localStorage.getItem("ha_felicity_show_pv") !== "0"; } catch (e) {}
@@ -2147,31 +2149,10 @@ class FelicityEMSCard extends LitElement {
             ` : ''}
           </div>
 
-          <!-- Schedule stats -->
-          <div class="stats-row">
-            <div class="stat">
-              <ha-icon icon="mdi:battery-charging"></ha-icon>
-              <span>${chargeSlots}${tomorrowChargeSlots > 0 ? `+${tomorrowChargeSlots}` : ''} charge</span>
-            </div>
-            <div class="stat">
-              <ha-icon icon="mdi:transmission-tower-export"></ha-icon>
-              <span>${dischargeSlots} sell</span>
-            </div>
-            <div class="stat">
-              <ha-icon icon="mdi:lightning-bolt"></ha-icon>
-              <span>${this._fmt(gridPlanned, 1)} kWh planned</span>
-            </div>
-            <div class="stat">
-              <ha-icon icon="mdi:weather-night"></ha-icon>
-              <span>${this._fmt(reserve, 1)} kWh overnight need</span>
-            </div>
-            ${flexLoadConfigs.length > 0 ? html`
-            <div class="stat">
-              <ha-icon icon="mdi:power-plug-outline"></ha-icon>
-              <span>${activeLoadCount}/${flexLoadConfigs.length} loads active</span>
-            </div>
-            ` : ""}
-          </div>
+          <!-- Schedule stats: only what is actually happening -->
+          ${this._renderStats({ chargeSlots, tomorrowChargeSlots, dischargeSlots,
+                                gridPlanned, reserve, activeLoadCount,
+                                loadCount: flexLoadConfigs.length })}
 
           ${this._renderFlexLoads(flexLoadConfigs)}
 
@@ -2516,6 +2497,44 @@ class FelicityEMSCard extends LitElement {
     this.hass.callService("button", "press", { entity_id: eid });
   }
 
+  // The stats row names only what is happening: no "0 sell", no
+  // "0/1 loads active".  An empty row is not drawn at all.
+  _renderStats({ chargeSlots, tomorrowChargeSlots, dischargeSlots,
+                 gridPlanned, reserve, activeLoadCount, loadCount }) {
+    const items = [];
+    if (chargeSlots > 0 || tomorrowChargeSlots > 0) {
+      const count = tomorrowChargeSlots > 0
+        ? `${chargeSlots}+${tomorrowChargeSlots}` : `${chargeSlots}`;
+      items.push({ icon: "mdi:battery-charging", text: `${count} charge` });
+    }
+    if (dischargeSlots > 0) {
+      items.push({ icon: "mdi:transmission-tower-export", text: `${dischargeSlots} sell` });
+    }
+    if (gridPlanned >= 0.05) {
+      items.push({ icon: "mdi:lightning-bolt", text: `${this._fmt(gridPlanned, 1)} kWh planned` });
+    }
+    if (reserve >= 0.05) {
+      items.push({ icon: "mdi:weather-night", text: `${this._fmt(reserve, 1)} kWh overnight need` });
+    }
+    if (activeLoadCount > 0) {
+      items.push({
+        icon: "mdi:power-plug-outline",
+        text: loadCount > 1 ? `${activeLoadCount}/${loadCount} loads on` : "1 load on",
+      });
+    }
+    if (items.length === 0) return html``;
+    return html`
+      <div class="stats-row">
+        ${items.map((it) => html`
+          <div class="stat">
+            <ha-icon icon="${it.icon}"></ha-icon>
+            <span>${it.text}</span>
+          </div>
+        `)}
+      </div>
+    `;
+  }
+
   _renderScheduleReason() {
     const reason = this._getAttr("schedule_status", "schedule_reason");
     if (!reason) return html``;
@@ -2542,15 +2561,22 @@ class FelicityEMSCard extends LitElement {
       return { label: "Sheds last", cls: "prio-last" };
     };
 
+    // Folded by default, like Advanced settings.  The toggle line says
+    // what is running, and nothing when nothing is.
+    const toggle = html`
+      <div class="advanced-toggle loads-toggle"
+        @click=${() => { this._showLoads = !this._showLoads; this.requestUpdate(); }}>
+        <ha-icon icon="${this._showLoads ? 'mdi:chevron-up' : 'mdi:chevron-down'}"></ha-icon>
+        <span>Flexible loads</span>
+        ${anyOn ? html`<span class="loads-total on">· ${this._fmt(totalActive, 1)} kW now</span>` : ''}
+      </div>
+    `;
+    if (!this._showLoads) return toggle;
+
     return html`
+      ${toggle}
       <div class="loads-panel">
-        <div class="loads-panel-head">
-          <span class="loads-title">
-            <ha-icon icon="mdi:power-plug"></ha-icon> Flexible Loads
-            <span class="loads-shed-note">· shed only when lowering battery power is not enough</span>
-          </span>
-          <span class="loads-total ${anyOn ? 'on' : ''}">${this._fmt(totalActive, 1)} kW now</span>
-        </div>
+        <div class="loads-shed-note">Loads are shed only when lowering battery power is not enough</div>
         <div class="loads-list">
           ${configs.map((c) => {
             const max = c.max_power_kw > 0 ? c.max_power_kw : (c.active_power_kw || 1);
@@ -2696,24 +2722,6 @@ class FelicityEMSCard extends LitElement {
         border-radius: 8px;
         background: var(--secondary-background-color);
       }
-      .loads-panel-head {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 8px;
-      }
-      .loads-title {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        font-size: 0.82rem;
-        font-weight: 600;
-        color: var(--primary-text-color);
-      }
-      .loads-title ha-icon {
-        --mdc-icon-size: 18px;
-        color: #00BCD4;
-      }
       .loads-total {
         font-size: 0.8rem;
         font-weight: 600;
@@ -2837,6 +2845,10 @@ class FelicityEMSCard extends LitElement {
         font-weight: 400;
         color: var(--secondary-text-color);
         opacity: 0.8;
+        margin-bottom: 8px;
+      }
+      .loads-toggle .loads-total {
+        font-size: inherit;
       }
 
       /* Battery SOC indicator */

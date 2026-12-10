@@ -147,11 +147,12 @@ survives a Home Assistant restart.  The card shows a cyan countdown banner and a
 
 - A **cyan strip** under the price bars where a load is scheduled, and a
   "loads" legend entry.
-- **"N/M loads active"** in the stats row.
-- The **Flexible Loads panel**: one row per load with its on/off state, live
-  power and a fill bar (for the EV charger the real draw, with
-  `A · φ · V`), a **BOOST** chip during a boost, and a shed-priority badge
-  ("Sheds 1st / 2nd / last"); the header shows the total live power.
+- **"N/M loads on"** in the stats row, while a load runs.
+- The **Flexible loads** panel, folded by default: click it to open. Its
+  title line shows the total live power while a load runs. Opened, it has one
+  row per load with its on/off state, live power and a fill bar (for the EV
+  charger the real draw, with `A · φ · V`), a **BOOST** chip during a boost,
+  and a shed-priority badge ("Sheds 1st / 2nd / last").
 
 For automations: `flex_load_schedule`, `flex_load_states` and
 `flex_load_configs` are attributes of the `schedule_status` sensor.

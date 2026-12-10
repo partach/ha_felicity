@@ -51,7 +51,7 @@ behaviour, the simulator is the gate that decides whether you were right.
      #15), and never when tomorrow has a cheaper slot; MILP rewards energy
      above the reserve, up to that kWh cap, at `bar / eff`.  The cheapest
      day of the week fills the battery; an ordinary day buys only what it
-     needs.  The reason line says "store cheap energy for the coming days
+     needs.  The reason line says "storing cheap energy for the coming days
      (this week's average …)".
    **0b. Self-Sufficiency: the reserve by SUNRISE, not by midnight
    (maintainer, 31 Oct 2026).**  The purpose was that the new day does not
