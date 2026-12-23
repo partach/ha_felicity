@@ -114,7 +114,9 @@ maintainer makes a new decision, add it here in the same commit.
 **Flexible loads / EV**
 - **Home battery first, the car after** (24 + 30 Oct 2026).  "Car after" on a
   connection too small for both is NOT built yet: it needs a hold below max
-  SOC, unverified on hardware (test pending with the maintainer).
+  SOC, unverified on hardware (test pending with the maintainer).  A flexible
+  load's "cheap" is a battery charge slot, never "the battery is at Min SOC"
+  (23 Dec 2026, 8u).
 
 **Process**
 - **Strategy presets set only `grid_mode` and `optimization_priority`** —
@@ -221,7 +223,7 @@ this rule exists to prevent — don't.
 
 ### Before Concluding Any Work
 
-- Run `python -m pytest tests/` (must stay green; currently **1079**: 1076 pass + 3 documented skips; ~2.5 min serial, most of it the replays; `-n auto` ~40 s) — the whole
+- Run `python -m pytest tests/` (must stay green; currently **1084**: 1081 pass + 3 documented skips; ~2.5 min serial, most of it the replays; `-n auto` ~40 s) — the whole
   directory, not just `test_ems.py`.  A broken harness once stopped
   `test_coordinator.py` collecting entirely while the rest still said "passed";
   `tests/test_harness_integrity.py` now guards against that, but only if you run it.
@@ -282,7 +284,7 @@ custom_components/ha_felicity/
 tests/
 ├── conftest.py              # Shared HA-free bootstrap: stubs HA/pymodbus, loads the
 │                            #   REAL const.py (never a hand-typed replica — see below)
-├── test_ems.py              # 307 tests for the pure EMS algorithm (greedy + MILP)
+├── test_ems.py              # 323 tests for the pure EMS algorithm (greedy + MILP)
 ├── test_milp_solver_install.py # HiGHS installed at setup for MILP; a failed install never stops loading
 ├── test_lovelace_resources.py # each card registered once, whoever rewrote its URL (Marketplace)
 ├── test_coordinator.py      # Coordinator resilience (loaded against HA stubs)
@@ -1930,7 +1932,8 @@ all three modes; restoring the old MILP prefix fails 6).
 **The stats row shows only what is happening** (`_renderStats`): no
 "0 sell", no "0/1 loads active"; charge, sell, planned kWh, overnight need
 and running loads each appear only when non-zero, and an empty row is not
-drawn.
+drawn.  The Today tab shows charge slots as `today+tomorrow`; the Tomorrow tab
+shows tomorrow's own count and kWh (it said "12+12" for 12 slots until 8u).
 
 Backend populates `schedule_reason` on `ScheduleResult`. Exposed as
 `schedule_reason` attribute on the `schedule_status` sensor. The card
@@ -2014,10 +2017,10 @@ battery schedule itself.  They're additive consumption.
 
 **Scheduling**: `_schedule_flexible_loads()` in `ems.py` activates loads
 during (Oct 2026, issue #218 — see Known Issues 10 / 8j):
-- Battery charge slots (the grid feeds both)
-- Cheap slots the GRID feeds — price ≤ the dearest charge price AND the battery
-  is charging there or planned at its floor (`grid_fed_slots`).  A cheap slot
-  the battery is not charging in would be served by the battery (self-use).
+- Battery charge slots (the grid feeds both).  No other slot counts as cheap
+  (`grid_fed_slots` = the charge slots): elsewhere the battery would serve the
+  load (self-use).  **Not "planned at Min SOC" either (Dec 2026)** — see Known
+  Issues 8u.
 - Negative-price slots
 - PV-surplus slots that FIT the load: `_flex_pv_surplus_kw` = forecast PV ×
   today's confidence − the hourly consumption PROFILE, and the slot counts only
@@ -3751,6 +3754,30 @@ test, a form that forgets what was typed, a serial link tested as TCP, the
 default model written into the entry).  `voluptuous` was added to
 `requirements-test.txt` for it.
 
+### 8u. The car charged all afternoon while the battery waited at Min SOC — FIXED (23 Dec 2026)
+
+Maintainer's card, 22 Dec 23:30 (MILP, Save Money, 60 kWh at 55 %, Min SOC
+35 %, 3.7 kWh of sun tomorrow): the battery "flat" from 07:00 to 21:00 and the
+EV (smart) scheduled from 13:30.  Rebuilt from the screenshot's price bars.
+
+- **The flat line is the plan working as decided**: it is Min SOC (35 %), not
+  empty.  With 0.31-0.36 all day, storing night energy to stay above it costs
+  €0.35-0.55 more than running the house on the grid until the 0.19-0.29
+  evening.
+- **The car was wrong.**  A load's "cheap" slots were those priced ≤ the
+  dearest battery charge slot where the grid feeds the house, and that
+  included every slot planned at Min SOC (#218).  One marginal 16:00 battery
+  slot at 0.31 therefore opened 13:30-16:00 and 19:45-21:00.  Against "home battery
+  first, the car after", and it assumed the inverter stops at Min SOC — with a
+  lower minimum of its own the car would drain the battery.  Now only the
+  battery's charge slots count (today and tomorrow, `smart` and `cheap_only`).
+- **"12+12 charge" on the Tomorrow tab**: `_simResult` holds the viewed day,
+  and tomorrow's count was added to it again.
+
+Pinned by `test_a_battery_at_min_soc_does_not_open_the_day_for_the_car` (both
+engines, today and tomorrow) and the scenario
+`ev_min_soc_all_day_waits_for_battery`; both fail on the old rule (MILP).
+
 ### 9. `working_mode` (4353) is a STATUS register, not a settable mode — FIXED
 TREX-5/10 register 4353 ("Working Mode": Power On / Standby / Bypass /
 Off-grid / Fault / Line / PV Charge) is the inverter's **running-status
@@ -3775,8 +3802,8 @@ provided") and can be removed; the new `sensor.*_working_mode` replaces it.
 test is per load (covers its minimum power), uses the hourly profile and the
 confidence-scaled PV, and a stepped charger is set to the step the surplus
 covers.  Problem 4 is resolved the other way round: a cheap slot only runs a
-load where the GRID feeds it (battery charging, or planned at its floor) — with
-no charge slot there is still no cheap threshold, on purpose, because in
+load where the battery is charging (until Dec 2026 also where it was planned at
+its floor — 8u) — with no charge slot there is still no cheap threshold, on purpose, because in
 self-use the battery would serve the load.  The scenario now asserts < 0.5 kWh
 of the load's draw uncovered by sun (it schedules nothing at 16:00).  **Still
 open**: the battery plan does not include the load (it no longer drains the
@@ -4330,7 +4357,7 @@ in the solver (loads as decision variables, not just overlays).
 
 ## Testing
 
-Tests are in `tests/` (**1079 tests**: 1076 pass, 3 skip — the card-contract exemptions for the two monitor-only models; 1,379 of the former total were `test_planner.py`, removed with the exact planner). `test_ems.py` (307) imports `ems.py` directly — bypassing HA dependencies — and tests the pure scheduling functions. `test_coordinator.py` and `test_select.py` load their HA-dependent modules against the stubs in `tests/conftest.py`. Install with `pip install -r requirements-test.txt`; **Home Assistant is deliberately NOT a test dependency**.
+Tests are in `tests/` (**1084 tests**: 1081 pass, 3 skip — the card-contract exemptions for the two monitor-only models; 1,379 of the former total were `test_planner.py`, removed with the exact planner). `test_ems.py` (323) imports `ems.py` directly — bypassing HA dependencies — and tests the pure scheduling functions. `test_coordinator.py` and `test_select.py` load their HA-dependent modules against the stubs in `tests/conftest.py`. Install with `pip install -r requirements-test.txt`; **Home Assistant is deliberately NOT a test dependency**.
 
 ```bash
 # Run all tests
@@ -4480,7 +4507,7 @@ the free Actions minutes ran out).**  Both workflows (`ci.yml`,
   merges untested.  `manifest.json` is deliberately NOT ignored
   (`test_milp_solver_install` reads it; hassfest checks it).
 CI also caches pip, installs once, runs pytest with **`-n auto`**
-(pytest-xdist, in `requirements-test.txt`: same 1076 + 3, ~2.5 min → ~40 s on
+(pytest-xdist, in `requirements-test.txt`: same 1081 + 3, ~2.5 min → ~40 s on
 four cores), and has no setup-node step (the runner ships Node; there is no
 package.json).  A docs-only PR gets no CI run — if branch protection ever
 requires these checks, such a PR waits for them.

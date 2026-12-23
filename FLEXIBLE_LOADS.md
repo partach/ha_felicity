@@ -85,8 +85,7 @@ forecast or SOC change); the switches are set every poll (10 s).  A load that is
 
 | Condition | Meaning |
 |---|---|
-| **Battery charge slot** | The EMS is buying grid energy for the battery here — the cheapest moments it found. |
-| **Cheap, and the grid feeds the house** | The price is at or below the dearest slot the battery charges in, *and* the grid feeds the house there (battery charging, or planned at its minimum). In any other slot the battery would feed the load in self-use, so the cheap price would never be paid. If the battery buys nothing today, no slot counts as cheap. |
+| **Battery charge slot** | The EMS is buying grid energy for the battery here — the cheapest moments it found, and the grid feeds the load too. In any other slot the battery would feed the load in self-use. So the home battery comes first and the load follows it: if the battery buys nothing, no slot counts as cheap, also while the battery sits at Min SOC. |
 | **Negative price** | You are paid to consume. |
 | **Solar surplus that covers the load** | Forecast PV (scaled by how well today's sun matches the forecast) minus the house's hourly consumption profile is at least the load's power — for a stepped charger, its lowest step. A charger running on sun alone gets the highest step the surplus covers. |
 
@@ -101,7 +100,7 @@ comes first.  They are not included in the battery's SOC line either.
 |---|---|
 | **smart** (default) | every condition above |
 | **solar_only** | solar-surplus slots only |
-| **cheap_only** | cheap (as defined above) and negative-price slots |
+| **cheap_only** | battery charge slots and negative-price slots |
 | **always_on** | every slot — safe power still steps the current down when a phase is overloaded |
 
 Loads 2 and 3 always use *smart*.

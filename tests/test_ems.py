@@ -4466,13 +4466,45 @@ class TestFlexibleLoadScheduling:
         # ... but a cheap slot the battery is NOT charging in does not: the
         # inverter is in self-use there, so the battery would serve the load
         # and the cheap price would never be paid (issue #218).
-        floor = config.battery_discharge_min_pct + 1.0
         for s in {2, 3, 4, 5} - charging:
-            if result.soc_trajectory[s] > floor:
-                assert s not in load_0_slots, f"slot {s} is battery-fed"
+            assert s not in load_0_slots, f"slot {s} is battery-fed"
 
-    def test_cheap_slot_runs_the_load_when_the_battery_is_at_its_floor(self):
-        """At the floor the house is on grid passthrough, so a cheap slot is cheap."""
+    @pytest.mark.parametrize("strategy", ["smart", "cheap_only"])
+    @pytest.mark.parametrize("engine", ["greedy", "milp"])
+    def test_a_battery_at_min_soc_does_not_open_the_day_for_the_car(self, engine, strategy):
+        """Maintainer's card, 22 Dec 2026: battery flat at Min SOC all day, its
+        charging planned in the cheap evening.  One charge slot at the daytime
+        price must not make every slot up to that price a car slot: home
+        battery first, the car after."""
+        if engine == "milp":
+            pytest.importorskip("pulp")
+        ev = FlexibleLoadConfig(enabled=True, name="EV", switch_entity="switch.ev",
+                                rated_power_kw=3.7, current_entity="number.ev",
+                                current_steps=[6, 10, 13, 16], default_current=16)
+        config = EMSConfig(
+            grid_mode="from_grid", battery_capacity_kwh=60.0, efficiency=0.95,
+            battery_discharge_min_pct=35.0, safe_power_kw=8.0,
+            inverter_max_power_kw=10.0, consumption_est_kwh=36.0,
+            scheduler_engine=engine, flexible_loads=[ev], ev_charge_strategy=strategy)
+        day = [0.36] * 13 + [0.31] * 4 + [0.34] * 3 + [0.31, 0.28, 0.24, 0.20]
+        for prices_today, prices_tomorrow, hour in (
+                (day, [], 0), ([0.336] * 24, day, 23)):
+            result = calculate_schedule(config, EMSState(
+                battery_soc_pct=36.0, slot_prices_today=prices_today,
+                slot_prices_tomorrow=prices_tomorrow,
+                current_hour=hour, current_minute=0, price_reference_eur_kwh=0.34))
+            if prices_tomorrow:
+                plan, loads, traj = (result.tomorrow_scheduled_slots,
+                                     result.tomorrow_load_slots, result.tomorrow_soc_trajectory)
+            else:
+                plan, loads, traj = (result.scheduled_slots,
+                                     result.load_slots, result.soc_trajectory)
+            charging = {i for i, a in plan.items() if a == "charge"}
+            assert charging and min(traj) <= 36.0, "premise: charges, and sits at Min SOC"
+            assert max(day[i] for i in charging) >= 0.31, "premise: a dear charge slot"
+            assert set(loads.get(0, {})) == charging
+
+    def test_cheap_is_limited_to_the_grid_fed_slots(self):
         load = FlexibleLoadConfig(enabled=True, name="Boiler",
                                   switch_entity="switch.boiler", rated_power_kw=2.0)
         result = ems._schedule_flexible_loads(

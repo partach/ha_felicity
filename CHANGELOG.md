@@ -2,6 +2,16 @@
 
 ### [Unreleased]
 
+- **The car no longer charges ahead of the home battery.** On a day the
+  battery was planned at Min SOC, a flexible load on *smart* or *cheap only*
+  also ran in every slot as cheap as the battery's dearest charge slot: a
+  single 0.31 battery slot let the car charge all afternoon at 0.31 while the
+  battery waited for the 0.19-0.29 evening. Loads now follow the battery's
+  charge slots only (plus enough solar surplus and negative prices, as
+  before).
+- **EMS card: the Tomorrow tab counted tomorrow's charge slots twice** ("12+12
+  charge" for 12 slots). It now shows tomorrow's own slots and kWh; the Today
+  tab keeps "today+tomorrow".
 - **EMS card: shorter and to the point.** The stats row shows only what is
   happening (no "0 sell", no "0/1 loads active"). The Flexible loads panel is
   folded by default, like Advanced settings; its title line shows the live
