@@ -1469,10 +1469,10 @@ def _schedule_flexible_loads(
     All other loads always use the smart overlay.
 
     ``grid_fed_slots``, when given, narrows "cheap" to slots where the GRID
-    feeds the house: the battery is charging there, or the plan has it at its
-    floor.  In any other slot the inverter runs in self-use, so a load switched
-    on for a cheap price is served by the battery instead and the cheap price is
-    never paid — the battery is, and refilled later at a round-trip loss.
+    feeds the house: the slots the battery is charging in.  In any other slot
+    the inverter runs in self-use, so a load switched on for a cheap price is
+    served by the battery instead and the cheap price is never paid — the
+    battery is, and refilled later at a round-trip loss.
 
     ``currents_out``, when given, receives the planned current per slot for
     each charger with current steps: in a slot it runs for the sun alone, the
@@ -2890,11 +2890,14 @@ def calculate_schedule(config: EMSConfig, state: EMSState) -> ScheduleResult:
         charge_prices = [p for i, p in remaining
                          if result.scheduled_slots.get(i) == "charge"]
         flex_buy_threshold = max(charge_prices) if charge_prices else None
-        floor_pct = config.battery_discharge_min_pct + 1.0
+        # A battery planned at Min SOC does NOT make a slot grid-fed (Dec 2026).
+        # It did: one marginal 0.31 charge slot then opened every slot up to
+        # 0.31 with the battery at its floor, and the car charged all afternoon
+        # ahead of the battery's own 0.19-0.29 evening ("home battery first, the
+        # car after").  It also relied on the inverter stopping at Min SOC,
+        # which nothing tells it to: with a lower minimum of its own the car
+        # drains the battery.
         grid_fed = {i for i, _ in remaining if result.scheduled_slots.get(i) == "charge"}
-        traj = result.soc_trajectory or []
-        grid_fed |= {i for i, _ in remaining
-                     if i < len(traj) and traj[i] is not None and traj[i] <= floor_pct}
         result.load_slots = _schedule_flexible_loads(
             config.flexible_loads,
             remaining,
@@ -2921,12 +2924,8 @@ def calculate_schedule(config: EMSConfig, state: EMSState) -> ScheduleResult:
                 if result.tomorrow_scheduled_slots.get(i) == "charge"
             ]
             tmr_threshold = max(tmr_charge_prices) if tmr_charge_prices else flex_buy_threshold
-            tmr_traj = result.tomorrow_soc_trajectory or []
             tmr_grid_fed = {i for i, _ in tmr_remaining
                             if result.tomorrow_scheduled_slots.get(i) == "charge"}
-            tmr_grid_fed |= {i for i, _ in tmr_remaining
-                             if i < len(tmr_traj) and tmr_traj[i] is not None
-                             and tmr_traj[i] <= floor_pct}
             result.tomorrow_load_slots = _schedule_flexible_loads(
                 config.flexible_loads,
                 tmr_remaining,

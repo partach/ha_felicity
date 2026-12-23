@@ -1093,6 +1093,49 @@ SCENARIOS = [
         ),
     },
 
+    {
+        "name": "ev_min_soc_all_day_waits_for_battery",
+        "desc": "MAINTAINER CARD (22 Dec 2026, 23:30): 60 kWh at 55 %, Min SOC 35 %, Save "
+                "Money, 3.7 kWh of sun tomorrow.  The battery rides at Min SOC from 07:00 "
+                "to 21:00 (0.31-0.36, storing does not pay) and charges in the 0.19-0.29 "
+                "evening.  The smart EV used to run from 13:30 as well, because one battery "
+                "slot at 0.31 made every slot at Min SOC up to 0.31 count as cheap.  Home "
+                "battery first: the car runs only where the battery charges.",
+        "config": dict(grid_mode="from_grid", optimization_priority="cost",
+                       battery_capacity_kwh=59.88, battery_discharge_min_pct=35,
+                       battery_charge_max_pct=100, efficiency=0.95,
+                       safe_power_kw=8.0, inverter_max_power_kw=10.0,
+                       consumption_est_kwh=37.2,
+                       flexible_loads=[ev_charger(kw=3.7, amps=16)],
+                       ev_charge_strategy="smart"),
+        "state": dict(battery_soc_pct=55.0,
+                      slot_prices_today=[0.33] * 94 + [0.336, 0.33],
+                      slot_prices_tomorrow=[
+                          0.372, 0.352, 0.356, 0.352, 0.352, 0.348, 0.348, 0.344, 0.348, 0.344, 0.344, 0.336,
+                          0.332, 0.328, 0.324, 0.324, 0.32, 0.32, 0.32, 0.32, 0.324, 0.32, 0.32, 0.324,
+                          0.328, 0.34, 0.348, 0.352, 0.348, 0.352, 0.352, 0.356, 0.352, 0.352, 0.36, 0.352,
+                          0.352, 0.352, 0.352, 0.356, 0.352, 0.352, 0.348, 0.336, 0.344, 0.34, 0.332, 0.328,
+                          0.332, 0.328, 0.324, 0.316, 0.32, 0.312, 0.312, 0.304, 0.312, 0.312, 0.312, 0.308,
+                          0.312, 0.312, 0.312, 0.312, 0.312, 0.32, 0.324, 0.332, 0.316, 0.328, 0.332, 0.336,
+                          0.332, 0.332, 0.328, 0.324, 0.328, 0.324, 0.316, 0.312, 0.308, 0.3, 0.288, 0.28,
+                          0.292, 0.276, 0.263, 0.239, 0.263, 0.247, 0.247, 0.227, 0.219, 0.211, 0.203, 0.193,
+                      ],
+                      pv_hourly_kwh=pv_bell(3.7, sunrise=8, sunset=17),
+                      pv_hourly_kwh_tomorrow=pv_bell(3.7, sunrise=8, sunset=17),
+                      consumption_hourly_kwh=dict.fromkeys(range(24), 1.55),
+                      pv_actual_today_kwh=3.9, pv_forecast_today=3.7,
+                      pv_forecast_remaining=0.0, pv_forecast_tomorrow=3.7,
+                      price_reference_eur_kwh=0.34,
+                      current_hour=23, current_minute=30, sunrise_hour=8.0, sunset_hour=17.0),
+        "expect": lambda r, s: (
+            bool(r.get("tomorrow_charge_slots"))
+            and set((r.get("tomorrow_load_slots") or {}).get(0, {}))
+            == set(r["tomorrow_charge_slots"]),
+            (f"battery charges tomorrow in {r.get('tomorrow_charge_slots')}; EV in "
+             f"{sorted((r.get('tomorrow_load_slots') or {}).get(0, {}))} (must be the same)"),
+        ),
+    },
+
 ]
 
 

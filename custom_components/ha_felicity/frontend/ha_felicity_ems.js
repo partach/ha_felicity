@@ -1961,7 +1961,11 @@ class FelicityEMSCard extends LitElement {
     const dischargeSlots = simR?.dischargeCount ?? this._getAttr("schedule_status", "scheduled_discharge_slots") ?? 0;
     const todayPlanned = (todaySimR?.planned ?? this._getAttr("schedule_status", "grid_energy_planned_kwh")) || 0;
     const tomorrowPlannedKwh = (todaySimR?.tomorrowPlanned ?? this._getAttr("schedule_status", "tomorrow_planned_kwh")) || 0;
-    const gridPlanned = todayPlanned + tomorrowPlannedKwh;
+    // The stats row: the Today tab shows "today+tomorrow"; on the Tomorrow tab
+    // _simResult already holds tomorrow's counts, so adding tomorrow's again
+    // showed "12+12 charge" for 12 slots.
+    const viewTomorrow = !!this._showingTomorrow;
+    const gridPlanned = viewTomorrow ? tomorrowPlannedKwh : todayPlanned + tomorrowPlannedKwh;
     const flexLoadConfigs = this._getAttr("schedule_status", "flex_load_configs") || [];
     const flexLoadStates = this._getAttr("schedule_status", "flex_load_states") || {};
     const activeLoadCount = Object.values(flexLoadStates).filter(v => v).length;
@@ -2150,7 +2154,10 @@ class FelicityEMSCard extends LitElement {
           </div>
 
           <!-- Schedule stats: only what is actually happening -->
-          ${this._renderStats({ chargeSlots, tomorrowChargeSlots, dischargeSlots,
+          ${this._renderStats({
+            chargeSlots: viewTomorrow ? (simR?.chargeCount ?? tomorrowChargeSlots) : chargeSlots,
+            tomorrowChargeSlots: viewTomorrow ? 0 : tomorrowChargeSlots,
+            dischargeSlots,
                                 gridPlanned, reserve, activeLoadCount,
                                 loadCount: flexLoadConfigs.length })}
 
