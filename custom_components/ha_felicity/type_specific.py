@@ -151,8 +151,8 @@ class TypeSpecificHandler:
         _LOGGER.debug("Unable to determine operational mode")
         return None
 
-    def determine_phase_currents(self, data: dict) -> list[float] | None:
-        """Absolute grid current per phase, [L1, L2, L3], or None."""
+    def _phase_current_keys(self) -> tuple[str, ...] | None:
+        """The model's grid-current registers, [L1, L2, L3]."""
         if self._inverter_model in TREX_TELEMETRY_MODELS:
             keys = ("ac_input_current", "ac_input_current_l2", "ac_input_current_l3")
         elif self._inverter_model in ECO_TIMEOFUSE_MODELS:
@@ -161,29 +161,37 @@ class TypeSpecificHandler:
             keys = ("grid_a_current",)      # one phase, the inverter's grid port
         else:
             return None
-        return [abs(data.get(k) or 0.0) for k in keys]
+        return keys
 
-    def determine_max_amperage(self, data: dict) -> float:
+    def determine_phase_currents(self, data: dict) -> list[float | None] | None:
+        """Absolute grid current per phase, [L1, L2, L3], or None.
+
+        A phase this poll did not read is None in the list, and the result is
+        None when no phase was read: a missed read is not 0 A.
+        """
+        keys = self._phase_current_keys()
+        if keys is None:
+            return None
+        values = [data.get(k) for k in keys]
+        if all(v is None for v in values):
+            return None
+        return [None if v is None else abs(v) for v in values]
+
+    def determine_max_amperage(self, data: dict) -> float | None:
         """Return highest absolute grid current across all phases.
 
         Uses abs() to detect overcurrent in both directions:
         positive (importing from grid) and negative (exporting to grid).
-        """
-        if self._inverter_model in TREX_TELEMETRY_MODELS:
-            phase_1 = abs(data.get("ac_input_current", 0.0))
-            phase_2 = abs(data.get("ac_input_current_l2", 0.0))
-            phase_3 = abs(data.get("ac_input_current_l3", 0.0))
-            return max(phase_1, phase_2, phase_3)
-        elif self._inverter_model in ECO_TIMEOFUSE_MODELS:
-            phase_1 = abs(data.get("phase_a_ct_current", 0.0))
-            phase_2 = abs(data.get("phase_b_ct_current", 0.0))
-            phase_3 = abs(data.get("phase_c_ct_current", 0.0))
-            return max(phase_1, phase_2, phase_3)
-        elif self.monitor_only:
-            return abs(data.get("grid_a_current") or 0.0)
 
-        _LOGGER.debug("max current not found / is None")
-        return None
+        None when no phase current is in ``data``: the group was not read this
+        poll.  It used to read as 0.0 A, and safe power then put a throttled
+        battery back to full power on one missed read.
+        """
+        currents = self.determine_phase_currents(data)
+        if currents is None:
+            _LOGGER.debug("max current not found / is None")
+            return None
+        return max(c for c in currents if c is not None)
 
     def determine_grid_power(self, data: dict) -> float | None:
         """Return total grid power in watts (signed).
@@ -271,6 +279,13 @@ class TypeSpecificHandler:
             "econ_rule_1_voltage":  self._handle_econ_rule_1_voltage,
             "operating_mode" :  self._handle_operating_mode,
         }
+        if (register_name == "operating_mode"
+                and self._inverter_model in OPERATING_MODE_MODELS):
+            # The Operating Mode entity (and the write_register service): the
+            # register gets the value the user chose.  The EMS's own
+            # idle/charge/discharge translation is apply_rule1_mode — routed
+            # through it, "Backup mode" (1) was written as Economic (2).
+            return await self.async_write_register("operating_mode", value)
 
         handler = handlers.get(register_name)
         if handler:
@@ -278,12 +293,46 @@ class TypeSpecificHandler:
             if handled:
                 _LOGGER.debug("Special handling applied for %s (model %s)", register_name, self._inverter_model)
                 return True
+            if handled is None:
+                # The handler is this model's and its write FAILED.  No
+                # standard write after it: that one takes `value` unconverted
+                # (watts into a T-REX-25/50 kW register).
+                return False
 
         # Fallback: normal write
         _LOGGER.debug("Using standard write for %s (no special handler or not handled)", register_name)
         return await self.async_write_register(register_name, value)
     
       
+    async def apply_rule1_mode(self, enable_value: int) -> bool:
+        """Put the inverter in the mode in which it obeys (or ignores) rule 1.
+
+        The coordinator's state transition calls this first, with ITS value —
+        0 idle, 1 charging, 2 discharging — which is not a register value: on
+        T-REX-5/6/10 both 1 and 2 mean operating_mode = 2 (Economic).  Kept
+        apart from write_type_specific_register("operating_mode", v), which an
+        entity uses to write the mode the user picked.  False when the write
+        that makes the inverter obey the rule failed.
+        """
+        return await self._handle_operating_mode(enable_value)
+
+    def rule1_weekday_register(self) -> tuple[str, list[str] | None] | None:
+        """(key, day names by bit) of the weekday mask rule 1 obeys, or None.
+
+        T-REX-5/6/10 have a mask per rule; T-REX-25/50 and the IVGM have ONE
+        mask for all six rules (`eco_effectiveweek`), which the EMS has never
+        written.  The names come from the model's own map (bit 0 first); None
+        where the map does not define them (IVGM: only "127 = every day" has
+        been seen, so the bit order is unknown).
+        """
+        for key in ("econ_rule_1_effective_week", "eco_effectiveweek"):
+            info = self.register_map.get(key)
+            if info is not None:
+                options = info.get("options")
+                names = list(options) if isinstance(options, list) and len(options) == 7 else None
+                return key, names
+        return None
+
     async def _handle_rule_1_start_day(self, value: int) -> bool:
         """Handle writing start day register (model-specific)."""
         if self._inverter_model in OPERATING_MODE_MODELS:
@@ -432,16 +481,20 @@ class TypeSpecificHandler:
     
         return False
         
-    async def _handle_econ_rule_1_power(self, value: int) -> bool:
+    async def _handle_econ_rule_1_power(self, value: int) -> bool | None:
         """
           Handle writing stop power register (model-specific).
           for trex-10: in watts (also used in coordinator)
           for trex-50: in kW and Zero-export Power (assumed rule is leading and this value is independent)
         """
+        # Returns True (written), None (this model's write failed — see
+        # write_type_specific_register) or False (not handled here).  It used
+        # to return True whatever the write did, so safe power recorded a cut
+        # the inverter never received.
         if self._inverter_model in OPERATING_MODE_MODELS:
-            await self.async_write_register("econ_rule_1_power", value)
-            return True
-      
+            written = await self.async_write_register("econ_rule_1_power", value)
+            return True if written else None
+
         elif self._inverter_model in ECO_TIMEOFUSE_MODELS:
             # `value` arrives in WATTS from the coordinator.  TREX-25/50 expect
             # kW in this register; the IVGM expects W — its protocol document
@@ -454,11 +507,11 @@ class TypeSpecificHandler:
             # legitimately disagree about it.  Asking the telemetry list here
             # made a 5 kW command write raw 500 instead of 5000.
             scaled = value if self._inverter_model in SETPOINT_WATT_MODELS else round(value / 1000.0)
-            await self.async_write_register("econ_rule_1_power", scaled)
+            written = await self.async_write_register("econ_rule_1_power", scaled)
             # in testing it seemed that this register also needs to be set to the same amount to enable charging at least. Not sure for selling...
             if self.peak_shaving_enabled: # only when in charging mode
                await self.async_write_register("grid_peak_shaving_power", scaled)
-            return True
+            return True if written else None
       
         return False
 

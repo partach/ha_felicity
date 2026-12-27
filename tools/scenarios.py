@@ -1136,6 +1136,182 @@ SCENARIOS = [
         ),
     },
 
+    # ── December 2026 code audit ─────────────────────────────────────────────
+
+    {
+        "name": "make_room_flag_no_dear_reshop",
+        "desc": "AUDIT: today 0.45, tomorrow 0.10, 30 % SOC.  The selector defers to tomorrow "
+                "(nothing today).  With 'discharge to make room for negative prices' ON the "
+                "re-shop after validation ran without its price ceiling and bought four "
+                "0.45 slots today.  The flag must change nothing here.",
+        "config": dict(grid_mode="from_grid", optimization_priority="cost",
+                       battery_capacity_kwh=20.0, battery_discharge_min_pct=20,
+                       battery_charge_max_pct=100, efficiency=0.90,
+                       safe_power_kw=5.0, inverter_max_power_kw=10.0,
+                       consumption_est_kwh=24.0,
+                       discharge_to_make_room_for_negative_price=True),
+        "state": dict(battery_soc_pct=30.0, slot_prices_today=flat(0.45),
+                      slot_prices_tomorrow=flat(0.10),
+                      pv_hourly_kwh={}, pv_actual_today_kwh=0.0,
+                      pv_forecast_today=0.0, pv_forecast_remaining=0.0,
+                      pv_forecast_tomorrow=0.0,
+                      current_hour=14, current_minute=0),
+        "expect": lambda r, s: (
+            not r["charge_slots"] and bool(r["tomorrow_charge_slots"]),
+            (f"nothing at 0.45 today (got {r['charge_slots']}), the night at 0.10 instead "
+             f"(tomorrow {r['tomorrow_charge_slots']})"),
+        ),
+    },
+
+    {
+        "name": "two_charge_windows_small_battery",
+        "desc": "AUDIT: 10 kWh battery at its 20 % floor, 30 kWh/day, no sun.  Night 0.05, "
+                "morning 0.40, midday 0.04, evening 0.45.  The MILP charges in BOTH cheap "
+                "windows (the house empties the battery in between); its slot extraction "
+                "capped the day at one battery of room and kept only the midday.  Greedy "
+                "plans one fill (its deficit model) — it must only stay out of dear slots.",
+        "single_day": True,
+        "config": dict(grid_mode="from_grid", optimization_priority="cost",
+                       battery_capacity_kwh=10.0, battery_discharge_min_pct=20,
+                       battery_charge_max_pct=100, efficiency=0.90,
+                       safe_power_kw=5.0, inverter_max_power_kw=10.0,
+                       consumption_est_kwh=30.0),
+        "state": dict(battery_soc_pct=20.0,
+                      slot_prices_today=[0.25] * 2 + [0.05] * 3 + [0.25] + [0.40] * 5
+                      + [0.04] * 4 + [0.25] * 2 + [0.45] * 5 + [0.25] * 2,
+                      pv_hourly_kwh={}, pv_actual_today_kwh=0.0,
+                      pv_forecast_today=0.0, pv_forecast_remaining=0.0,
+                      current_hour=0, current_minute=0),
+        "expect": lambda r, s: (
+            bool(r["charge_prices"]) and max(r["charge_prices"]) <= 0.05 + 1e-6
+            and (r["engine"] != "milp"
+                 or (any(2 <= i < 5 for i in r["charge_slots"])
+                     and any(11 <= i < 15 for i in r["charge_slots"]))),
+            (f"cheap slots only, and the MILP in the night AND the midday window "
+             f"(engine={r['engine']}, slots={r['charge_slots']})"),
+        ),
+    },
+
+    {
+        "name": "reserve_above_max_soc_buys_nothing",
+        "desc": "AUDIT: reserve target 90 % with Max SOC 80 %, battery AT 80 %.  Charging stops "
+                "at Max SOC, so the reserve cannot be bought — yet greedy booked a charge slot "
+                "in every plan (and a flexible load with it).  Nothing may be bought today.",
+        "single_day": True,
+        "config": dict(grid_mode="from_grid", optimization_priority="cost",
+                       battery_capacity_kwh=20.0, battery_discharge_min_pct=20,
+                       battery_charge_max_pct=80, efficiency=0.90,
+                       safe_power_kw=5.0, inverter_max_power_kw=10.0,
+                       consumption_est_kwh=6.0, reserve_target_pct=90),
+        "state": dict(battery_soc_pct=80.0, slot_prices_today=flat(0.30),
+                      pv_hourly_kwh={}, pv_actual_today_kwh=0.0,
+                      pv_forecast_today=0.0, pv_forecast_remaining=0.0,
+                      current_hour=12, current_minute=0),
+        "expect": lambda r, s: (
+            not r["charge_slots"] and r["reserve_pct"] == 90.0,
+            (f"no charge at Max SOC (got {r['charge_slots']}); the reserve shown stays "
+             f"the user's 90 % (got {r['reserve_pct']})"),
+        ),
+    },
+
+    {
+        "name": "to_grid_negative_prices_never_charge",
+        "desc": "AUDIT: sell-only mode with 'charge to full on negative prices' ON.  The MILP "
+                "marked every negative-price slot 'charge' after the solve, although to_grid "
+                "may not buy.  No charge slot, today or tomorrow, in either engine.",
+        "config": dict(grid_mode="to_grid", optimization_priority="cost",
+                       battery_capacity_kwh=10.0, battery_discharge_min_pct=20,
+                       battery_charge_max_pct=100, efficiency=0.90,
+                       safe_power_kw=5.0, inverter_max_power_kw=10.0,
+                       consumption_est_kwh=10.0,
+                       charge_to_full_on_negative_price=True),
+        "state": dict(battery_soc_pct=90.0,
+                      slot_prices_today=[0.30] * 10 + [-0.05] * 4 + [0.30] * 10,
+                      pv_hourly_kwh={}, pv_actual_today_kwh=0.0,
+                      pv_forecast_today=0.0, pv_forecast_remaining=0.0,
+                      current_hour=6, current_minute=0),
+        "expect": lambda r, s: (
+            not r["charge_slots"] and not r["tomorrow_charge_slots"],
+            (f"sell-only never charges (today {r['charge_slots']}, "
+             f"tomorrow {r['tomorrow_charge_slots']})"),
+        ),
+    },
+
+    {
+        "name": "full_battery_negative_tomorrow_no_phantom_charge",
+        "desc": "AUDIT: full battery, a small house (2.4 kWh/day), three negative-price hours "
+                "tomorrow, 'charge to full' OFF.  The MILP could buy energy and throw it away, "
+                "which pays at a negative price: 12:00-15:00 all came out as 'charge' with the "
+                "battery full after the first.  Only the hour that refills it may charge.",
+        "config": dict(grid_mode="from_grid", optimization_priority="cost",
+                       battery_capacity_kwh=10.0, battery_discharge_min_pct=20,
+                       battery_charge_max_pct=100, efficiency=0.90,
+                       safe_power_kw=5.0, inverter_max_power_kw=10.0,
+                       consumption_est_kwh=2.4),
+        "state": dict(battery_soc_pct=100.0, slot_prices_today=flat(0.20),
+                      slot_prices_tomorrow=[0.20] * 12 + [-0.05] * 3 + [0.20] * 9,
+                      pv_hourly_kwh={}, pv_actual_today_kwh=0.0,
+                      pv_forecast_today=0.0, pv_forecast_remaining=0.0,
+                      pv_forecast_tomorrow=0.0,
+                      current_hour=18, current_minute=0),
+        "expect": lambda r, s: (
+            not r["charge_slots"] and not {13, 14} & set(r["tomorrow_charge_slots"]),
+            (f"no charge into a full battery (today {r['charge_slots']}, "
+             f"tomorrow {r['tomorrow_charge_slots']})"),
+        ),
+    },
+
+    {
+        "name": "battery_above_max_soc_not_recharged",
+        "desc": "AUDIT: the sun left the battery at 100 % with Max SOC (the grid-charge "
+                "ceiling) at 80 %.  The MILP cut the battery to 80 % in its first slot — the "
+                "energy gone from the plan — and bought it back at 02:00, the cheapest slot, "
+                "with the battery really at 85 %.  Nothing is bought above Max SOC.",
+        "config": dict(grid_mode="from_grid", optimization_priority="cost",
+                       battery_capacity_kwh=20.0, battery_discharge_min_pct=20,
+                       battery_charge_max_pct=80, efficiency=0.90,
+                       safe_power_kw=5.0, inverter_max_power_kw=10.0,
+                       consumption_est_kwh=24.0),
+        "state": dict(battery_soc_pct=100.0, slot_prices_today=flat(0.30),
+                      slot_prices_tomorrow=[0.30] * 2 + [0.10] + [0.30] * 21,
+                      pv_hourly_kwh={}, pv_actual_today_kwh=0.0,
+                      pv_forecast_today=0.0, pv_forecast_remaining=0.0,
+                      pv_forecast_tomorrow=0.0,
+                      current_hour=23, current_minute=0),
+        "expect": lambda r, s: (
+            not r["charge_slots"] and all(
+                r["tomorrow_trajectory"][i] <= 80.05 for i in r["tomorrow_charge_slots"]),
+            (f"no charge while above Max SOC (today {r['charge_slots']}, tomorrow "
+             f"{r['tomorrow_charge_slots']}, SOC there "
+             f"{[r['tomorrow_trajectory'][i] for i in r['tomorrow_charge_slots']]})"),
+        ),
+    },
+
+    {
+        "name": "battery_below_min_soc_line_stays_put",
+        "desc": "AUDIT: 60 kWh at 20 % with Min SOC 35 %, cheap slots only from 20:00.  No "
+                "forced charge (maintainer decision) — and the SOC line must show that: it "
+                "was drawn jumping from 20 % to 35 % in the first slot with nothing charging.  "
+                "It may rise only in a charge slot.",
+        "single_day": True,
+        "config": dict(grid_mode="from_grid", optimization_priority="cost",
+                       battery_capacity_kwh=60.0, battery_discharge_min_pct=35,
+                       battery_charge_max_pct=100, efficiency=0.90,
+                       safe_power_kw=5.0, inverter_max_power_kw=10.0,
+                       consumption_est_kwh=12.0),
+        "state": dict(battery_soc_pct=20.0,
+                      slot_prices_today=[0.30] * 20 + [0.10] * 4,
+                      pv_hourly_kwh={}, pv_actual_today_kwh=0.0,
+                      pv_forecast_today=0.0, pv_forecast_remaining=0.0,
+                      current_hour=8, current_minute=0),
+        "expect": lambda r, s: (
+            all(r["trajectory"][i + 1] <= r["trajectory"][i] + 1e-9
+                for i in range(8, 23) if i not in r["charge_slots"]),
+            (f"the line rises only in charge slots {r['charge_slots']} "
+             f"(from 08:00: {r['trajectory'][8:]})"),
+        ),
+    },
+
 ]
 
 

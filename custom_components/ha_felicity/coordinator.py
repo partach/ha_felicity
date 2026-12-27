@@ -146,10 +146,63 @@ ANTICONFLICT_NO_COVER_EVIDENCE = 2
 # load that moves, without cutting before the limit is actually exceeded.
 SAFE_POWER_TARGET = 0.9
 
+#: A price that is missing for less than this does not end a charge or a sale:
+#: a price entity is briefly unavailable when its integration reloads.  Longer
+#: than this and the inverter goes idle — price unknown means idle.
+PRICE_OUTAGE_GRACE_S = 300
+#: The same planner error is logged with its traceback at most this often.
+PLANNER_ERROR_LOG_INTERVAL_S = 600
+#: A battery SOC that one poll did not read is taken from the last reading for
+#: at least this long (or three polls, whichever is longer) before it counts as
+#: unknown.
+SOC_HOLD_MIN_S = 60
+
 # Reduce noise from pymodbus
 # Setting parent logger to CRITICAL to catch all sub-loggers
 logging.getLogger("pymodbus").setLevel(logging.CRITICAL)
 logging.getLogger("pymodbus.logging").setLevel(logging.CRITICAL)
+
+
+def sanitize_slot_overrides(raw) -> tuple[dict, list[str]]:
+    """The card's slot overrides, reduced to what the EMS can execute.
+
+    Returns ``(overrides, dropped)``.  Kept: ``today`` / ``tomorrow`` dicts
+    whose keys are a slot number (stored as ``str(int)``) and whose values are
+    exactly "charge" or "discharge", plus the ``date`` stamp.  Anything else is
+    listed in ``dropped``.  The service takes any JSON, the result is stored in
+    entry.options, and a key like "02:15" raised in the planner on every poll
+    for as long as it was stored.
+    """
+    if not raw:
+        return {}, []
+    if not isinstance(raw, dict):
+        return {}, [f"payload of type {type(raw).__name__}"]
+    clean: dict = {"today": {}, "tomorrow": {}}
+    dropped: list[str] = []
+    for day in ("today", "tomorrow"):
+        slots = raw.get(day)
+        if slots is None:
+            continue
+        if not isinstance(slots, dict):
+            dropped.append(f"{day}: {type(slots).__name__}")
+            continue
+        for key, action in slots.items():
+            index = None
+            if isinstance(key, int) and not isinstance(key, bool):
+                index = key
+            elif isinstance(key, str) and key.strip().isascii() and key.strip().isdigit():
+                index = int(key.strip())
+            if (index is None or index < 0 or not isinstance(action, str)
+                    or action not in ("charge", "discharge")):
+                dropped.append(f"{day}[{key!r}]={action!r}")
+                continue
+            clean[day][str(index)] = action
+    for key in raw:
+        if key not in ("today", "tomorrow", "date"):
+            dropped.append(f"key {key!r}")
+    if isinstance(raw.get("date"), str):
+        clean["date"] = raw["date"]
+    return clean, dropped
 
 
 def _parse_current_steps(text) -> list[int]:
@@ -168,6 +221,52 @@ def _parse_current_steps(text) -> list[int]:
 
 class HA_FelicityCoordinator(DataUpdateCoordinator):
     """Felicity Solar Inverter Data Update Coordinator."""
+
+    # Defaults for state added after tests began building coordinators
+    # without __init__ (object.__new__): a class default keeps both working.
+    _slot_overrides: dict | None = None
+    # When the price became unusable (epoch), None while it is usable; whether
+    # this outage has been reported.
+    _price_unavailable_since: float | None = None
+    _price_outage_warned: bool = False
+    # The planner's last failure ("Type: text"), None while it works, and
+    # what was last logged with a traceback and when.
+    _planner_error: str | None = None
+    _planner_error_logged: tuple[str, float] | None = None
+    # The last SOC actually read, and when.
+    _last_good_soc: float | None = None
+    _last_good_soc_ts: float = 0.0
+    # The day the flexible-load schedule was planned for.
+    _flex_load_schedule_day = None
+    _rule1_weekday_auto_noted: bool = False
+    # (day, start, stop, mask) of the rule-1 window conflict last logged.
+    _rule1_window_logged: tuple | None = None
+    # Read groups the last poll gave up on (see _groups_to_adapt).
+    _abandoned_groups: frozenset = frozenset()
+
+    @property
+    def slot_overrides(self) -> dict:
+        """The card's manual slot overrides: {"today", "tomorrow", "date"}."""
+        if self._slot_overrides is None:
+            self._slot_overrides = {}
+        return self._slot_overrides
+
+    @slot_overrides.setter
+    def slot_overrides(self, value) -> None:
+        # Every assignment is cleaned: what is stored in entry.options (or
+        # handed in by a service call) is not trusted to be well-formed.
+        clean, dropped = sanitize_slot_overrides(value)
+        self._warn_dropped_overrides(dropped)
+        self._slot_overrides = clean
+
+    @staticmethod
+    def _warn_dropped_overrides(dropped: list[str]) -> None:
+        if dropped:
+            _LOGGER.warning(
+                "Slot overrides: ignored %d entr%s that are not a slot number "
+                "with 'charge' or 'discharge': %s",
+                len(dropped), "y" if len(dropped) == 1 else "ies",
+                ", ".join(dropped[:10]) + (" …" if len(dropped) > 10 else ""))
 
     def __init__(
         self, 
@@ -267,7 +366,9 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
         self.sunrise_hour: float | None = None
         self.sunset_hour: float | None = None
         self.scheduled_slots: dict[int, str] = {}  # {slot_idx: "charge" | "discharge"}
-        self.slot_overrides: dict = config_entry.options.get("slot_overrides", {})  # manual overrides from card, persisted in entry.options
+        # Manual overrides from the card, persisted in entry.options (cleaned
+        # by the property's setter).
+        self.slot_overrides = config_entry.options.get("slot_overrides", {})
         self.cheap_slots_remaining: int = 0
         self.grid_energy_planned: float = 0.0
         self.schedule_status: str = "unknown"
@@ -589,6 +690,154 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
                 return False
         return self.connected
             
+    async def _on_price_unusable(self) -> None:
+        """No usable price this poll (entity unavailable, or its min / average
+        / max missing): the plan and the state decision are skipped.
+
+        Without this nothing ended an action that was running when the price
+        went away — a 30-minute charge override ran on for hours.  A short
+        outage (the price integration reloading) changes nothing; after
+        PRICE_OUTAGE_GRACE_S the inverter goes idle through the normal
+        transition, as "price unknown" does in _determine_energy_state.
+        """
+        now = time.time()
+        if self._price_unavailable_since is None:
+            self._price_unavailable_since = now
+            self._price_outage_warned = False
+        outage_s = now - self._price_unavailable_since
+        if outage_s < PRICE_OUTAGE_GRACE_S:
+            return
+        if self.config_entry.options.get("grid_mode", "off") != "off":
+            self.schedule_status = "no_price"
+            self.schedule_reason = (
+                f"No electricity price for {outage_s / 60:.0f} min — inverter idle "
+                "until it is back")
+        if self._current_energy_state not in ("charging", "discharging"):
+            return
+        if not self._price_outage_warned:
+            self._price_outage_warned = True
+            _LOGGER.warning(
+                "No usable electricity price for %.0f min while %s — going idle "
+                "until the price is back", outage_s / 60, self._current_energy_state)
+        if await self._transition_to_state("idle"):
+            self._charge_commit_start_soc = None
+            self._charge_commit_until_ts = 0.0
+            self._current_energy_state = "idle"
+            self._last_state_change = datetime.now()
+
+    def _price_is_back(self) -> None:
+        if self._price_unavailable_since is not None:
+            if self._price_outage_warned:
+                _LOGGER.info("Electricity price is back after %.0f min",
+                             (time.time() - self._price_unavailable_since) / 60)
+            self._price_unavailable_since = None
+            self._price_outage_warned = False
+            # Plan again now: the status still says "no price", and an
+            # unchanged-inputs skip would leave it saying so.
+            self._last_schedule_input_hash = None
+
+    async def _run_plan_step(self, price_mode: str, battery_soc: float | None) -> None:
+        """Make the plan (auto) or the threshold schedule (manual).
+
+        A failure in here must neither be silent nor leave the inverter in
+        its last state: it is logged, the plan is cleared so the state
+        decision returns idle, and the rest of the poll (transition,
+        self-heal, safe power) still runs.
+        """
+        try:
+            if price_mode == "auto":
+                await self._calculate_schedule(battery_soc)
+            else:
+                # Manual mode: the displayed schedule must follow the PRICE
+                # THRESHOLD, not a stale optimizer plan (which would show
+                # charge slots above the threshold).
+                self._build_manual_schedule()
+        except Exception as err:
+            self._on_planner_error(err)
+        else:
+            self._planner_error = None
+
+    def _on_planner_error(self, err: Exception) -> None:
+        text = f"{type(err).__name__}: {err}"
+        now = time.time()
+        logged = self._planner_error_logged
+        # Every poll fails the same way: one traceback per 10 minutes.
+        if (logged is None or logged[0] != text
+                or now - logged[1] >= PLANNER_ERROR_LOG_INTERVAL_S):
+            self._planner_error_logged = (text, now)
+            _LOGGER.error(
+                "EMS planner failed — plan cleared, inverter idle until it works "
+                "again: %s", text, exc_info=err)
+        self._planner_error = text
+        self.scheduled_slots = {}
+        self._tomorrow_scheduled_slots = {}
+        self._clear_flex_load_schedule()
+        self.schedule_status = "error"
+        self.schedule_reason = (
+            f"Planner error: {type(err).__name__} — inverter idle; see the log")
+        # Idle means idle: not held on by the charge commitment, and the next
+        # poll plans again instead of skipping on unchanged inputs.
+        self._charge_commit_start_soc = None
+        self._charge_commit_until_ts = 0.0
+        self._last_schedule_input_hash = None
+
+    def _soc_or_last_good(self, soc: float | None) -> float | None:
+        """The SOC to act on: this poll's, else the last one read while fresh.
+
+        One missed read of the SOC's register group gave "SOC unknown" and
+        with it idle — a running charge was switched off (three register
+        writes) and on again a poll later.  Past max(SOC_HOLD_MIN_S, 3 polls)
+        the SOC is unknown, as before.  The stale-data guard is separate: it
+        counts from the last poll that READ a SOC and stops the planner.
+        """
+        now = time.time()
+        if soc is not None:
+            self._last_good_soc = soc
+            self._last_good_soc_ts = now
+            return soc
+        if self._last_good_soc is None:
+            return None
+        interval = getattr(self, "update_interval", None)
+        try:
+            interval_s = interval.total_seconds() if interval is not None else 0.0
+        except (AttributeError, TypeError):
+            interval_s = 0.0
+        if now - self._last_good_soc_ts <= max(SOC_HOLD_MIN_S, 3 * interval_s):
+            _LOGGER.debug("Battery SOC not read this poll — using the last reading (%.1f%%)",
+                          self._last_good_soc)
+            return self._last_good_soc
+        return None
+
+    def _note_override_held_back(self, battery_soc: float | None, desired_state: str) -> None:
+        """Say so when the override on the current slot is not what runs.
+
+        A sell override at or below the reserve (or a charge override on a
+        full battery) is held back by the state decision; the card went on
+        saying "Manual override: discharge this slot" over an idle inverter.
+        Status text only — what runs is unchanged.
+        """
+        slot = self._current_slot_index()
+        if slot is None or battery_soc is None:
+            return
+        action = (self.slot_overrides.get("today") or {}).get(str(slot))
+        opts = self.config_entry.options
+        grid_mode = opts.get("grid_mode", "off")
+        if action == "discharge" and desired_state != "discharging":
+            if grid_mode not in ("to_grid", "both"):
+                return
+            floor = opts.get("battery_discharge_min_level", 20)
+            what = "Min SOC"
+            if opts.get("price_mode", "manual") == "auto" and self._reserve_target_pct > floor:
+                floor, what = self._reserve_target_pct, "the reserve"
+            if battery_soc <= floor:
+                self.schedule_reason = (
+                    f"Manual override: discharge held — battery at {what} ({floor:.0f} %)")
+        elif action == "charge" and desired_state != "charging":
+            charge_max = opts.get("battery_charge_max_level", 100)
+            if grid_mode in ("from_grid", "both") and battery_soc >= charge_max:
+                self.schedule_reason = (
+                    f"Manual override: charge held — battery at max SOC ({charge_max:.0f} %)")
+
     def _determine_energy_state(self, battery_soc: float | None) -> str:
         """Determine desired energy management state based on price_mode setting.
 
@@ -604,6 +853,10 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
 
         if battery_soc is None:
             _LOGGER.info("Battery SOC state unknown, returning idle")
+            return "idle"
+
+        if self._planner_error is not None:
+            # The plan step failed this poll (see _run_plan_step).
             return "idle"
 
         charge_max = opts.get("battery_charge_max_level", 100)
@@ -713,9 +966,11 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
         coordinator cannot tell, after a restart, whether "tomorrow" still
         means tomorrow — see _rotate_slot_overrides.
         """
-        self.slot_overrides = {
-            "today": dict(overrides.get("today") or {}),
-            "tomorrow": dict(overrides.get("tomorrow") or {}),
+        clean, dropped = sanitize_slot_overrides(overrides)
+        self._warn_dropped_overrides(dropped)
+        self._slot_overrides = {
+            "today": clean.get("today", {}),
+            "tomorrow": clean.get("tomorrow", {}),
             "date": datetime.now().date().isoformat(),
         }
         self._persist_slot_overrides()
@@ -1071,6 +1326,11 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
         opts = self.config_entry.options
         grid_mode = opts.get("grid_mode", "off")
         prices = self.slot_prices_today
+        # Flexible loads are scheduled by the planner, i.e. in auto mode only.
+        # What the last auto plan left behind must not run on: after a switch
+        # to manual the loads kept following its slot numbers, every day.
+        # (EV Boost does not need a schedule.)
+        self._clear_flex_load_schedule()
         if grid_mode == "off" or not prices or self.price_threshold is None:
             self.scheduled_slots = {}
             self._tomorrow_scheduled_slots = {}
@@ -1502,6 +1762,7 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
         self._flex_load_scheduled = result.load_slots
         self._flex_load_currents = result.load_currents or {}
         self._flex_load_scheduled_tomorrow = result.tomorrow_load_slots
+        self._flex_load_schedule_day = now.date()    # slot numbers mean this day
 
         if result.price_threshold is not None:
             self.price_threshold = result.price_threshold
@@ -1525,6 +1786,19 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
         "Sunday", "Monday", "Tuesday", "Wednesday",
         "Thursday", "Friday", "Saturday",
     ]
+    # date.weekday() → the day's name as the register maps spell it.
+    _PY_WEEKDAY_NAMES: ClassVar[list[str]] = [
+        "Monday", "Tuesday", "Wednesday", "Thursday",
+        "Friday", "Saturday", "Sunday",
+    ]
+
+    def _rule1_weekday_register(self) -> tuple[str | None, list[str] | None]:
+        """(key, day names by bit) of the weekday mask rule 1 obeys on this
+        model; (None, None) when it has none (monitor-only)."""
+        found = self.TypeSpecificHandler.rule1_weekday_register()
+        if not isinstance(found, tuple):
+            return None, None
+        return found
 
     def _anticonflict_idle_helped(self, data: dict) -> bool | None:
         """Did going idle lower the grid import?  (Issue #239.)
@@ -1590,7 +1864,12 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
         data = self.data or {}
         start_raw = data.get("econ_rule_1_start_time")
         stop_raw = data.get("econ_rule_1_stop_time")
-        week_raw = data.get("econ_rule_1_effective_week")
+        # The weekday mask is read through the model's own key.  T-REX-25/50
+        # and the IVGM have `eco_effectiveweek` (one mask for all six rules);
+        # read as econ_rule_1_effective_week it was always None there and the
+        # whole check, time window included, never ran on those models.
+        week_key, day_names = self._rule1_weekday_register()
+        week_raw = data.get(week_key) if week_key else None
 
         # Can't evaluate without the window registers (e.g. not in this
         # model's register set or not yet read).
@@ -1621,10 +1900,14 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
         def weekday_ok(d) -> bool:
             if all_days:
                 return True
-            # Inverter mask: bit0=Sunday .. bit6=Saturday.
-            # Python isoweekday(): Mon=1 .. Sun=7 → Sun maps to 0.
-            bit = d.isoweekday() % 7
-            return bool(week_mask & (1 << bit))
+            # The bit order comes from the model's map (bit 0 = its first
+            # option; Sunday on every map that has one).  Where the map does
+            # not define it (IVGM) only "0x7F = every day" is known, so a
+            # restricted mask cannot be shown to allow this day.
+            name = self._PY_WEEKDAY_NAMES[d.weekday()]
+            if not day_names or name not in day_names:
+                return False
+            return bool(week_mask & (1 << day_names.index(name)))
 
         opts = self.config_entry.options
         grid_mode = opts.get("grid_mode", "off")
@@ -1684,9 +1967,11 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
         if affected == 0:
             return None
 
-        enabled_days = [
-            self._WEEKDAY_NAMES[i] for i in range(7) if week_mask & (1 << i)
-        ]
+        if day_names:
+            enabled_days = [day_names[i] for i in range(7) if week_mask & (1 << i)]
+        else:
+            # Bit order unknown on this model: say it is restricted, name no day.
+            enabled_days = [f"restricted (mask 0x{week_mask:02X}; set in the Felicity app)"]
         warning = {
             "conflict": True,
             "affected_slots": affected,
@@ -1695,16 +1980,24 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
             "rule1_start_time": f"{start_raw >> 8:02d}:{start_raw & 0xFF:02d}",
             "rule1_stop_time": f"{stop_raw >> 8:02d}:{stop_raw & 0xFF:02d}",
             "rule1_effective_days": enabled_days,
+            "rule1_weekday_mask": week_mask,
+            "rule1_weekday_register": week_key,
+            "weekday_bit_order_known": bool(day_names),
         }
-        _LOGGER.warning(
-            "Economic Rule 1 window mismatch: %d scheduled slot(s) fall "
-            "outside the inverter's rule 1 window (time %s-%s, days %s). "
-            "The inverter will ignore charge/discharge commands outside "
-            "this window. Adjust the rule 1 Start/Stop Time and Effective "
-            "Week on the inverter, or the schedule won't execute.",
-            affected, warning["rule1_start_time"], warning["rule1_stop_time"],
-            ", ".join(enabled_days) or "none",
-        )
+        # Once a day per window, not every poll: the card shows the banner for
+        # as long as the conflict lasts, the log only needs to say it once.
+        logged_key = (datetime.now().date(), start_raw, stop_raw, week_mask)
+        if logged_key != self._rule1_window_logged:
+            self._rule1_window_logged = logged_key
+            _LOGGER.warning(
+                "Economic Rule 1 window mismatch: %d scheduled slot(s) fall "
+                "outside the inverter's rule 1 window (time %s-%s, days %s). "
+                "The inverter will ignore charge/discharge commands outside "
+                "this window. Adjust the rule 1 Start/Stop Time and Effective "
+                "Week on the inverter, or the schedule won't execute.",
+                affected, warning["rule1_start_time"], warning["rule1_stop_time"],
+                ", ".join(enabled_days) or "none",
+            )
         return warning
 
     # ── Flexible load helpers ────────────────────────────────────
@@ -1805,6 +2098,24 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
             _LOGGER.info("EV Boost restored after restart: %d min remaining",
                          int((until - time.time()) / 60))
 
+    def _clear_flex_load_schedule(self) -> None:
+        """Forget the planned load slots (the loads then switch off; a running
+        EV Boost is not a schedule and is unaffected)."""
+        self._flex_load_scheduled = {}
+        self._flex_load_currents = {}
+        self._flex_load_scheduled_tomorrow = {}
+        self._flex_load_schedule_day = None
+
+    def _drop_flex_load_schedule_of_another_day(self) -> None:
+        """A load schedule is slot numbers of ONE day.  When no plan has
+        replaced it by the next day (price outage, stale data, manual mode)
+        yesterday's slots must not be replayed."""
+        planned_for = self._flex_load_schedule_day
+        if (self._flex_load_scheduled and planned_for is not None
+                and planned_for != datetime.now().date()):
+            _LOGGER.info("Flexible loads: dropping the schedule planned for %s", planned_for)
+            self._clear_flex_load_schedule()
+
     def _seed_flex_load_states(self, loads) -> None:
         """Learn each load's real on/off state the first time it is seen.
 
@@ -1837,6 +2148,7 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
         loads = self._build_flex_load_configs()
         await self._restore_ev_boost()
         self._seed_flex_load_states(loads)
+        self._drop_flex_load_schedule_of_another_day()
         ev_boost = self.ev_boost_active
 
         # EV Boost override: force EV charger (first EV-capable load) on at max
@@ -2159,7 +2471,9 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
         price_mode = opts.get("price_mode", "manual")
 
         # Set schedule_status for manual mode (schedule optimizer only runs in auto)
-        if price_mode == "manual" and self.slot_prices_today and self.price_threshold is not None:
+        if (price_mode == "manual" and self.slot_prices_today
+                and self.price_threshold is not None
+                and self._planner_error is None):     # an error stays visible
             self.schedule_status = "manual"
             self.schedule_reason = "Manual mode — schedule follows price threshold"
 
@@ -2965,8 +3279,17 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
 
         # --- 4. Get fresh currents and currently applied power limit ---
         max_current = self.TypeSpecificHandler.determine_max_amperage(new_data)
-        if max_current is not None:
-            new_data["highest_grid_current_now"] = max_current
+        if max_current is None:
+            # The grid current was not read this poll (a missed read).  No
+            # reading is not 0 A: nothing is cut, restored, shed or let back on
+            # it, and the last measured current stands.  (It read as 0.0 A, and
+            # one missed read put a throttled battery back to full power.)
+            if user_level_changed:
+                self._last_user_power_level = previous_user_level   # seen again next poll
+                self._last_known_max_amperage = previous_max
+            _LOGGER.debug("Safe power: grid current not read this poll — no change")
+            return self.safe_max_power or user_level
+        new_data["highest_grid_current_now"] = max_current
         self._last_max_grid_current = max_current
         phase_currents = self.TypeSpecificHandler.determine_phase_currents(new_data)
         self._last_phase_currents = phase_currents if isinstance(phase_currents, list) else None
@@ -3079,14 +3402,27 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
             _LOGGER.info("Writing safe power limit: %dW (level %d)%s",
                          target_watts, safe_level,
                          " (user change)" if user_level_changed else "")
+            # The write path reports failure by returning False (it never
+            # raises).  A failed cut used to be recorded as applied and started
+            # the settle wait with the overcurrent still there.
             try:
-                await self.TypeSpecificHandler.write_type_specific_register("econ_rule_1_power", target_watts)
+                written = await self.TypeSpecificHandler.write_type_specific_register(
+                    "econ_rule_1_power", target_watts)
+            except Exception as err:
+                _LOGGER.error("Failed to write power limit: %s", err)
+                written = False
+            if written:
                 if safe_level < base_level:
                     self._safe_power_cut_ts = time.time()
                 self.safe_max_power = safe_level
-            except Exception as err:
-                _LOGGER.error("Failed to write power limit: %s", err)
-                # Don't update internal state on failure → retry next cycle
+            else:
+                _LOGGER.warning(
+                    "Safe power: writing the %dW limit failed — the inverter still "
+                    "has the old one; retrying next poll", target_watts)
+                if user_level_changed:
+                    self._last_user_power_level = previous_user_level
+                    self._last_known_max_amperage = previous_max
+                return self.safe_max_power or base_level
         else:
             _LOGGER.debug("No change needed (level %d)", safe_level)
             self.safe_max_power = safe_level
@@ -3161,7 +3497,9 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
         # inverter with "rule 1 = charge" but "mode = General", i.e. inert,
         # exactly the reported failure.  Abort and let the next cycle retry
         # the whole transition atomically.
-        mode_ok = await self.TypeSpecificHandler.write_type_specific_register("operating_mode", enable_value)
+        # Not a register write of enable_value: the handler translates it into
+        # the mode in which this model obeys rule 1 (apply_rule1_mode).
+        mode_ok = await self.TypeSpecificHandler.apply_rule1_mode(enable_value)
         if not mode_ok and new_state != "idle":
             _LOGGER.error(
                 "CRITICAL: Failed to set operating mode (Economic) for state %s — "
@@ -3255,7 +3593,20 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
                         current_stop,
                     )
 
-        if opts.get("rule1_weekday", "manual") == "auto":
+        week_key, _names = self._rule1_weekday_register()
+        if (opts.get("rule1_weekday", "manual") == "auto"
+                and week_key != "econ_rule_1_effective_week"):
+            # T-REX-25/50, IVGM: the mask (`eco_effectiveweek`) is shared by
+            # all six rules and the EMS has never written it — and does not
+            # start now.  The write used to go to a key these maps do not
+            # have: an ERROR every poll and nothing written.
+            if week_key and not self._rule1_weekday_auto_noted:
+                self._rule1_weekday_auto_noted = True
+                _LOGGER.warning(
+                    "Rule 1 weekday 'auto' does nothing on this model: its weekday "
+                    "mask (%s) applies to all six rules and is set in the Felicity "
+                    "app — the EMS does not write it", week_key)
+        elif opts.get("rule1_weekday", "manual") == "auto":
             target_week = 0x7F  # all 7 days enabled (bit0=Sun..bit6=Sat)
             current_week = data.get("econ_rule_1_effective_week")
             if current_week != target_week:
@@ -3446,12 +3797,33 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
         if "split_from" in group:
             self._group_timeout_strikes.pop(group["split_from"], None)
 
+    def _groups_to_adapt(self, silent: list[dict], abandoned: list[dict]) -> list[dict]:
+        """The silent reads of this poll that count against their own group.
+
+        ``silent``: reads that got no reply in a poll that ran to its end.
+        ``abandoned``: the run of consecutive silent reads on which the poll
+        was given up (MAX_CONSECUTIVE_READ_TIMEOUTS, nothing answered after
+        them).  That run is what a link dropping mid-poll looks like — a
+        gateway reboot, a Wi-Fi drop — and it used to split every group in it
+        on that single miss, for good: a dozen short outages took a T-REX-10
+        from 37 read groups to 44, each extra request costing poll time at
+        2400 baud.  So an abandoned run is the link's, unless the very same
+        groups were abandoned in the previous poll too: a link does not drop
+        at the same register twice running, a block the inverter never
+        answers does.
+        """
+        previous = self._abandoned_groups
+        self._abandoned_groups = frozenset((g["start"], g["count"]) for g in abandoned)
+        repeated = [g for g in abandoned if (g["start"], g["count"]) in previous]
+        return silent + repeated
+
     def _adapt_read_groups(self, timed_out: list[dict]) -> None:
         """Isolate reads that time out — or that the inverter answers with
         ILLEGAL DATA ADDRESS — while the rest of the poll succeeds.
 
         Only called when at least one read in the same poll was answered, so a
-        dead link (handled by the backoff) never splits or drops anything.  An
+        dead link (handled by the backoff) never splits or drops anything; a
+        link that drops MID-poll is kept out by _groups_to_adapt.  An
         illegal-address reply is handled exactly like a silent read: a group is
         split to isolate the address, a register that never answered is dropped
         after DEAD_REGISTER_STRIKES polls in a row, a block whose two halves both
@@ -3581,6 +3953,12 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
         poll_started = time.monotonic()
         timed_out_groups: list[dict] = []
         illegal_groups: list[dict] = []
+        # Whose fault is a silent read?  The group's when the link answered
+        # after it; the link's when the poll was given up on that run of
+        # silence (see _groups_to_adapt).
+        silent_run: list[dict] = []      # silent since the last answer
+        silent_groups: list[dict] = []   # silent, and the link answered later
+        abandoned_groups: list[dict] = []
         silent_retries = 0
         groups_ok = 0
 
@@ -3597,9 +3975,11 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
                 except Exception as err:
                     _LOGGER.error("Read error at address %d, count: %d error:%s", start_addr, count, err)
                     timed_out_groups.append(group)
+                    silent_run.append(group)
                     consecutive_timeouts += 1
                     if consecutive_timeouts >= MAX_CONSECUTIVE_READ_TIMEOUTS:
                         if not any_read_ok:
+                            self._abandoned_groups = frozenset()
                             self._start_read_backoff(
                                 f"{consecutive_timeouts} consecutive reads without response")
                             raise UpdateFailed(
@@ -3609,11 +3989,14 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
                         _LOGGER.warning(
                             "%d consecutive reads without response — skipping the "
                             "rest of this poll cycle", consecutive_timeouts)
+                        abandoned_groups, silent_run = silent_run, []
                         break
                     continue
 
                 # Any response — even a Modbus exception — proves the link is up.
                 consecutive_timeouts = 0
+                silent_groups.extend(silent_run)
+                silent_run = []
                 # pymodbus retries silently; each retry cost a full timeout.
                 retries = getattr(result, "retries", 0)
                 if isinstance(retries, int):
@@ -3702,8 +4085,10 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
             self._plausibility.apply(new_data, time.time())
             self._record_poll_stats(poll_started, groups_ok, timed_out_groups, silent_retries,
                                     illegal_groups)
-            if any_read_ok and (timed_out_groups or illegal_groups):
-                self._adapt_read_groups(timed_out_groups + illegal_groups)
+            to_adapt = self._groups_to_adapt(
+                silent_groups + silent_run, abandoned_groups) + illegal_groups
+            if any_read_ok and to_adapt:
+                self._adapt_read_groups(to_adapt)
 
             # dynamically check which system we have an appropriated settings.
             operational_mode = self.TypeSpecificHandler.determine_operational_mode(new_data)
@@ -3735,312 +4120,319 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
                     else:
                         self.current_price = self.min_price = self.avg_price = self.max_price = self.price_threshold = None
                         return new_data # return with what we do have
+                # Only the conversion is guarded.  The try used to span the
+                # whole control block below, so ANY ValueError in the plan or
+                # the state decision was swallowed without a log line and the
+                # inverter stayed in its last state.
+                price_now = None
                 if price_state and price_state.state not in ("unknown", "unavailable", "none"):
                     try:
-                        self.current_price = float(price_state.state)
-                        new_data["current_price"] = self.current_price
-                        attrs = price_state.attributes
-
-                        def get_attr(names):
-                            for name in names:
-                                val = attrs.get(name)
-                                if val is not None:
-                                    return val
-                            return None
-
-                        self.max_price = get_attr(["max", "max_price", "Max price", "max price"])
-                        self.min_price = get_attr(["min", "min_price", "Min price", "min price"])
-                        self.avg_price = get_attr(["average", "average_price", "avg_price", "Avg price", "avg"])
-                        new_data["max_price"] = self.max_price
-                        new_data["min_price"] = self.min_price
-                        new_data["avg_price"] = self.avg_price
-                        if self.avg_price is not None and self.min_price is not None and self.max_price is not None:
-                            # Always calculate manual threshold (used in manual mode, and for available_info in both)
-                            level = self.config_entry.options.get("price_threshold_level", 5)
-                            if level <= 5:
-                                ratio = (level - 1) / 4.0
-                                manual_threshold = self.min_price + (self.avg_price - self.min_price) * ratio
-                            else:
-                                ratio = (level - 5) / 5.0
-                                manual_threshold = self.avg_price + (self.max_price - self.avg_price) * ratio
-
-                            price_mode = self.config_entry.options.get("price_mode", "manual")
-
-                            if price_mode == "manual":
-                                self.price_threshold = manual_threshold
-                            elif self.price_threshold is None:
-                                # Auto mode first-run: use manual as initial value
-                                # until the schedule computes its own threshold.
-                                # Once the schedule has run, its threshold is
-                                # authoritative and must NOT be overwritten here
-                                # every tick — that caused the threshold to bounce
-                                # between the manual calculation and the schedule's
-                                # max-charge-price on every 10s cycle.
-                                self.price_threshold = manual_threshold
-
-                            new_data["price_threshold"] = self.price_threshold
-
-                            # Initialize consumption store on first run
-                            await self._init_consumption_store()
-                            await self._backfill_consumption_history()
-                            await self._backfill_price_history()
-
-                            # Midnight bookkeeping (once per day change)
-                            now = datetime.now()
-                            if self._current_day != now.day:
-                                first_boot = self._current_day is None
-                                if first_boot:
-                                    _LOGGER.info(
-                                        "First tick — initializing day tracking "
-                                        "(skipping consumption recording for partial day)"
-                                    )
-                                else:
-                                    _LOGGER.info(
-                                        "New day detected — running midnight bookkeeping"
-                                    )
-                                battery_soc = self.TypeSpecificHandler.determine_battery_soc(new_data)
-                                self.battery_soc = battery_soc
-                                if not first_boot:
-                                    # Record deficit before rolling over (for next-day compensation)
-                                    self._calculate_yesterday_deficit(battery_soc)
-                                    # Record daily consumption for rolling average
-                                    await self._record_daily_consumption()
-                                self._soc_history = {}
-                                self._last_recorded_slot = -1
-                                self._pv_integrated_today_kwh = 0.0
-                                self._current_day = now.day
-
-                                # Propagate tomorrow's slot overrides → today
-                                await self._rotate_slot_overrides(first_boot=first_boot)
-                                if not first_boot:
-                                    await self._restamp_rule1_date()
-                                # Do NOT force-idle the inverter here.  A discharge
-                                # that's valid at 23:59 is usually still valid at
-                                # 00:01 (e.g., high evening price extending into
-                                # early morning, or a customer selling overnight
-                                # before negative-midday PV refills the battery).
-                                # The normal cycle below re-determines state from
-                                # current prices and only writes a transition if
-                                # the state actually changes.
-
-                            # Normal cycle: retrieve data, calculate, determine state
-                            self._retrieve_slot_prices(price_state)
-                            if self._record_daily_prices():
-                                await self._save_consumption_store()
-                            self._retrieve_pv_forecast()
-
-                            battery_soc = self.TypeSpecificHandler.determine_battery_soc(new_data)
-                            self.battery_soc = battery_soc
-                            self._record_soc_snapshot(battery_soc)
-                            # Refresh staleness ts (#6) only when at least one
-                            # register group actually read AND SOC parsed —
-                            # otherwise the guard could never trigger.
-                            if any_read_ok and battery_soc is not None:
-                                self._last_modbus_success_ts = time.time()
-                            # Cycle counting + SOH update (#13)
-                            self._track_cycle_throughput(battery_soc)
-                            # PV power integration (generator-port solar fix)
-                            self._integrate_pv_power()
-
-                            # In auto mode, run the schedule optimizer
-                            if price_mode == "auto":
-                                await self._calculate_schedule(battery_soc)
-                                # Schedule may have updated self.price_threshold
-                                new_data["price_threshold"] = self.price_threshold
-                            else:
-                                # Manual mode: the displayed schedule must follow
-                                # the PRICE THRESHOLD, not a stale optimizer plan.
-                                # _calculate_schedule only runs in auto, so
-                                # scheduled_slots would otherwise keep showing the
-                                # last MILP/greedy plan — including charge slots
-                                # ABOVE the threshold, which manual mode must
-                                # never do.  Rebuild it from the threshold here.
-                                self._build_manual_schedule()
-
-                            # Always calculate available info (visible in both modes)
-                            self._calculate_available_info(battery_soc)
-
-                            # Apply rule 1 time-window / weekday auto settings
-                            # if enabled.  Writes are idempotent — only happens
-                            # when the register doesn't already match the target.
-                            await self._apply_rule1_auto_settings(new_data)
-
-                            # Warn if the planned schedule falls outside the
-                            # inverter's Economic Rule 1 time/weekday window
-                            # (we don't write those registers in manual mode,
-                            # so the inverter would silently ignore our enable
-                            # command there).
-                            self.rule1_window_warning = self._check_rule1_window_conflict()
-
-                            # Update new_data with all results
-                            new_data["pv_forecast_today"] = self.pv_forecast_today
-                            new_data["pv_forecast_remaining"] = self.pv_forecast_remaining
-                            new_data["pv_forecast_tomorrow"] = self.pv_forecast_tomorrow
-                            new_data["cheap_slots_remaining"] = self.cheap_slots_remaining
-                            new_data["grid_energy_planned"] = self.grid_energy_planned
-                            new_data["schedule_status"] = self.schedule_status
-                            new_data["available_slots_at_threshold"] = self.available_slots_at_threshold
-                            new_data["available_energy_capacity"] = self.available_energy_capacity
-                            new_data["charge_likelihood"] = self.charge_likelihood
-                            new_data["weekly_avg_consumption"] = self.weekly_avg_consumption
-
-                            desired_state = self._determine_energy_state(battery_soc)
-
-                            # Anti-conflict guard (module constants, Known Issues 5
-                            # / 8g / 8r): when the grid imports while the battery
-                            # discharges, idle self-use may cover more of the house
-                            # than the rule-1 power does.  Filters spikes:
-                            #   - small/moderate import (200-2000W) must persist for
-                            #     ≥ANTICONFLICT_MIN_TICKS consecutive cycles
-                            #   - large import (>2000W) suppresses immediately
-                            #   - a suppression HOLDS discharge off for
-                            #     ANTICONFLICT_HOLD_S, then allows one retry.
-                            # The hold is what stops the flip-flop on a house wired
-                            # to the inverter's output: once idle, the battery covers
-                            # the house in self-use, the import disappears, and the
-                            # guard used to let discharge straight back in (156 rule
-                            # writes in two hours in the day-replay harness).
-                            # On a house wired on the GRID side (#239) idle covers
-                            # nothing — the import grows — so the hold kept the
-                            # battery idle all evening.  _anticonflict_idle_helped
-                            # watches the import after going idle and switches the
-                            # guard off when idle does not lower it.
-                            grid_power = None
-                            if desired_state == "discharging" and not self.anticonflict_idle_covers_house:
-                                pass   # idle does not cover this house: never suppress
-                            elif desired_state == "discharging" and time.time() < self._anticonflict_suppress_until_ts:
-                                if self._anticonflict_idle_helped(new_data) is False:
-                                    self._anticonflict_suppress_until_ts = 0.0   # resume the sale
-                                else:
-                                    _LOGGER.debug(
-                                        "Anti-conflict: discharge held off for %.0fs more",
-                                        self._anticonflict_suppress_until_ts - time.time())
-                                    desired_state = "idle"
-                            elif desired_state == "discharging":
-                                if hasattr(self.TypeSpecificHandler, 'determine_grid_power'):
-                                    grid_power = self.TypeSpecificHandler.determine_grid_power(new_data)
-                                if grid_power is not None and grid_power > ANTICONFLICT_SOFT_THRESHOLD_W:
-                                    self._anticonflict_import_ticks += 1
-                                    sustained = self._anticonflict_import_ticks >= ANTICONFLICT_MIN_TICKS
-                                    large = grid_power > ANTICONFLICT_HARD_THRESHOLD_W
-                                    if sustained or large:
-                                        _LOGGER.info(
-                                            "Anti-conflict: holding discharge off for %ds — grid "
-                                            "importing %.0fW while discharging (sustained=%d ticks, "
-                                            "large=%s); idle self-use may cover the house",
-                                            ANTICONFLICT_HOLD_S, grid_power,
-                                            self._anticonflict_import_ticks, large,
-                                        )
-                                        desired_state = "idle"
-                                        self._anticonflict_import_ticks = 0
-                                        self._anticonflict_suppress_until_ts = (
-                                            time.time() + ANTICONFLICT_HOLD_S
-                                        )
-                                        self._anticonflict_trip_import_w = grid_power
-                                        self._anticonflict_trip_ts = time.time()
-                                        self._anticonflict_idle_samples = []
-                                    else:
-                                        _LOGGER.debug(
-                                            "Anti-conflict: tolerating brief import %.0fW "
-                                            "(tick %d/%d) — keeping discharge",
-                                            grid_power,
-                                            self._anticonflict_import_ticks,
-                                            ANTICONFLICT_MIN_TICKS,
-                                        )
-                                else:
-                                    if self._anticonflict_import_ticks > 0:
-                                        _LOGGER.debug(
-                                            "Anti-conflict: import cleared (was %d ticks), "
-                                            "grid_power=%.0fW",
-                                            self._anticonflict_import_ticks,
-                                            grid_power if grid_power is not None else 0,
-                                        )
-                                    self._anticonflict_import_ticks = 0
-                            else:
-                                # Not trying to discharge — reset the counter so a
-                                # past spike doesn't carry over into the next
-                                # discharge window.
-                                self._anticonflict_import_ticks = 0
-
-                            # Minimum charge commitment (anti flip-flop).
-                            # When we're charging and the schedule suddenly
-                            # wants idle, hold the charge until the commitment
-                            # is satisfied.  This kills the seconds-scale
-                            # charge→off storm that occurs when SOC hovers
-                            # near the reserve target and the marginal deficit
-                            # oscillates in and out of the plan each tick.
-                            MIN_CHARGE_SOC_GAIN = 5.0      # %
-                            MIN_CHARGE_DURATION_S = 900    # 15 min (one slot)
-                            _commit_opts = self.config_entry.options
-                            charge_max_pct = _commit_opts.get("battery_charge_max_level", 100)
-                            commit_grid_mode = _commit_opts.get("grid_mode", "off")
-                            if (self._current_energy_state == "charging"
-                                    and desired_state == "idle"
-                                    and commit_grid_mode in ("from_grid", "both")
-                                    and battery_soc is not None
-                                    and battery_soc < charge_max_pct
-                                    and self._charge_commit_start_soc is not None):
-                                soc_gain = battery_soc - self._charge_commit_start_soc
-                                time_held = time.time() < self._charge_commit_until_ts
-                                if soc_gain < MIN_CHARGE_SOC_GAIN and time_held:
-                                    _LOGGER.info(
-                                        "Charge commitment: holding charge (gain %.1f%% "
-                                        "< %.1f%%, %.0fs left) — preventing flip-flop",
-                                        soc_gain, MIN_CHARGE_SOC_GAIN,
-                                        self._charge_commit_until_ts - time.time(),
-                                    )
-                                    desired_state = "charging"
-
-                            _LOGGER.debug(
-                                "State decision: desired=%s, current=%s, soc=%s%%, "
-                                "price=%s, threshold=%s, grid_power=%s",
-                                desired_state, self._current_energy_state,
-                                f"{battery_soc:.1f}" if battery_soc is not None else "?",
-                                f"{self.current_price:.4f}" if self.current_price is not None else "?",
-                                f"{self.price_threshold:.4f}" if self.price_threshold is not None else "?",
-                                f"{grid_power:.0f}W" if grid_power is not None else "?",
-                            )
-
-                            if self.inverter_model in MONITOR_ONLY_MODELS:
-                                # Nothing to drive (const.MONITOR_ONLY_MODELS):
-                                # report self-use, never attempt a transition.
-                                self._current_energy_state = "idle"
-                            elif desired_state != self._current_energy_state:
-                                success = await self._transition_to_state(desired_state)
-                                if success:
-                                    # Arm / disarm the charge commitment on the
-                                    # transition edge so each charge episode is
-                                    # a real block (anti flip-flop).
-                                    if desired_state == "charging":
-                                        self._charge_commit_start_soc = battery_soc
-                                        self._charge_commit_until_ts = (
-                                            time.time() + MIN_CHARGE_DURATION_S
-                                        )
-                                    else:
-                                        self._charge_commit_start_soc = None
-                                        self._charge_commit_until_ts = 0.0
-                                    self._current_energy_state = desired_state
-                                    self._last_state_change = now
-                                else:
-                                    _LOGGER.warning(
-                                        "State transition to %s failed — will retry next cycle (inverter may still be in %s)",
-                                        desired_state, self._current_energy_state,
-                                    )
-                            else:
-                                # No state change this cycle, but verify the
-                                # inverter hasn't silently dropped out of
-                                # Economic mode while we believe we're active.
-                                await self._ensure_economic_mode_when_active(new_data)
-                        else:
-                            _LOGGER.debug(
-                                "Cannot calculate price threshold: missing data (min=%s, avg=%s, max=%s)",
-                                self.min_price, self.avg_price, self.max_price
-                            )
-                            self.price_threshold = None
-
-                    except ValueError:
+                        price_now = float(price_state.state)
+                    except (TypeError, ValueError):
                         self.current_price = None
                         self.price_threshold = None
+                if price_now is None:
+                    await self._on_price_unusable()
+                else:
+                    self.current_price = price_now
+                    new_data["current_price"] = self.current_price
+                    attrs = price_state.attributes
+
+                    def get_attr(names):
+                        for name in names:
+                            val = attrs.get(name)
+                            if val is not None:
+                                return val
+                        return None
+
+                    self.max_price = get_attr(["max", "max_price", "Max price", "max price"])
+                    self.min_price = get_attr(["min", "min_price", "Min price", "min price"])
+                    self.avg_price = get_attr(["average", "average_price", "avg_price", "Avg price", "avg"])
+                    new_data["max_price"] = self.max_price
+                    new_data["min_price"] = self.min_price
+                    new_data["avg_price"] = self.avg_price
+                    if self.avg_price is not None and self.min_price is not None and self.max_price is not None:
+                        self._price_is_back()
+                        # Always calculate manual threshold (used in manual mode, and for available_info in both)
+                        level = self.config_entry.options.get("price_threshold_level", 5)
+                        if level <= 5:
+                            ratio = (level - 1) / 4.0
+                            manual_threshold = self.min_price + (self.avg_price - self.min_price) * ratio
+                        else:
+                            ratio = (level - 5) / 5.0
+                            manual_threshold = self.avg_price + (self.max_price - self.avg_price) * ratio
+
+                        price_mode = self.config_entry.options.get("price_mode", "manual")
+
+                        if price_mode == "manual":
+                            self.price_threshold = manual_threshold
+                        elif self.price_threshold is None:
+                            # Auto mode first-run: use manual as initial value
+                            # until the schedule computes its own threshold.
+                            # Once the schedule has run, its threshold is
+                            # authoritative and must NOT be overwritten here
+                            # every tick — that caused the threshold to bounce
+                            # between the manual calculation and the schedule's
+                            # max-charge-price on every 10s cycle.
+                            self.price_threshold = manual_threshold
+
+                        new_data["price_threshold"] = self.price_threshold
+
+                        # Initialize consumption store on first run
+                        await self._init_consumption_store()
+                        await self._backfill_consumption_history()
+                        await self._backfill_price_history()
+
+                        # Midnight bookkeeping (once per day change)
+                        now = datetime.now()
+                        if self._current_day != now.day:
+                            first_boot = self._current_day is None
+                            if first_boot:
+                                _LOGGER.info(
+                                    "First tick — initializing day tracking "
+                                    "(skipping consumption recording for partial day)"
+                                )
+                            else:
+                                _LOGGER.info(
+                                    "New day detected — running midnight bookkeeping"
+                                )
+                            battery_soc = self.TypeSpecificHandler.determine_battery_soc(new_data)
+                            self.battery_soc = battery_soc
+                            if not first_boot:
+                                # Record deficit before rolling over (for next-day compensation)
+                                self._calculate_yesterday_deficit(battery_soc)
+                                # Record daily consumption for rolling average
+                                await self._record_daily_consumption()
+                            self._soc_history = {}
+                            self._last_recorded_slot = -1
+                            self._pv_integrated_today_kwh = 0.0
+                            self._current_day = now.day
+
+                            # Propagate tomorrow's slot overrides → today
+                            await self._rotate_slot_overrides(first_boot=first_boot)
+                            if not first_boot:
+                                await self._restamp_rule1_date()
+                            # Do NOT force-idle the inverter here.  A discharge
+                            # that's valid at 23:59 is usually still valid at
+                            # 00:01 (e.g., high evening price extending into
+                            # early morning, or a customer selling overnight
+                            # before negative-midday PV refills the battery).
+                            # The normal cycle below re-determines state from
+                            # current prices and only writes a transition if
+                            # the state actually changes.
+
+                        # Normal cycle: retrieve data, calculate, determine state
+                        self._retrieve_slot_prices(price_state)
+                        if self._record_daily_prices():
+                            await self._save_consumption_store()
+                        self._retrieve_pv_forecast()
+
+                        soc_read = self.TypeSpecificHandler.determine_battery_soc(new_data)
+                        # A SOC this poll did not read is the last one read,
+                        # while that is fresh (see _soc_or_last_good).
+                        battery_soc = self._soc_or_last_good(soc_read)
+                        self.battery_soc = battery_soc
+                        self._record_soc_snapshot(battery_soc)
+                        # Refresh staleness ts (#6) only when at least one
+                        # register group actually read AND SOC parsed —
+                        # otherwise the guard could never trigger.
+                        if any_read_ok and soc_read is not None:
+                            self._last_modbus_success_ts = time.time()
+                        # Cycle counting + SOH update (#13)
+                        self._track_cycle_throughput(battery_soc)
+                        # PV power integration (generator-port solar fix)
+                        self._integrate_pv_power()
+
+                        # Auto: the schedule optimizer.  Manual: the schedule
+                        # the price threshold gives.  A failure clears the plan
+                        # and is reported; the cycle goes on (_run_plan_step).
+                        await self._run_plan_step(price_mode, battery_soc)
+                        if price_mode == "auto":
+                            # Schedule may have updated self.price_threshold
+                            new_data["price_threshold"] = self.price_threshold
+
+                        # Always calculate available info (visible in both modes)
+                        self._calculate_available_info(battery_soc)
+
+                        # Apply rule 1 time-window / weekday auto settings
+                        # if enabled.  Writes are idempotent — only happens
+                        # when the register doesn't already match the target.
+                        await self._apply_rule1_auto_settings(new_data)
+
+                        # Warn if the planned schedule falls outside the
+                        # inverter's Economic Rule 1 time/weekday window
+                        # (we don't write those registers in manual mode,
+                        # so the inverter would silently ignore our enable
+                        # command there).
+                        self.rule1_window_warning = self._check_rule1_window_conflict()
+
+                        # Update new_data with all results
+                        new_data["pv_forecast_today"] = self.pv_forecast_today
+                        new_data["pv_forecast_remaining"] = self.pv_forecast_remaining
+                        new_data["pv_forecast_tomorrow"] = self.pv_forecast_tomorrow
+                        new_data["cheap_slots_remaining"] = self.cheap_slots_remaining
+                        new_data["grid_energy_planned"] = self.grid_energy_planned
+                        new_data["schedule_status"] = self.schedule_status
+                        new_data["available_slots_at_threshold"] = self.available_slots_at_threshold
+                        new_data["available_energy_capacity"] = self.available_energy_capacity
+                        new_data["charge_likelihood"] = self.charge_likelihood
+                        new_data["weekly_avg_consumption"] = self.weekly_avg_consumption
+
+                        desired_state = self._determine_energy_state(battery_soc)
+                        self._note_override_held_back(battery_soc, desired_state)
+
+                        # Anti-conflict guard (module constants, Known Issues 5
+                        # / 8g / 8r): when the grid imports while the battery
+                        # discharges, idle self-use may cover more of the house
+                        # than the rule-1 power does.  Filters spikes:
+                        #   - small/moderate import (200-2000W) must persist for
+                        #     ≥ANTICONFLICT_MIN_TICKS consecutive cycles
+                        #   - large import (>2000W) suppresses immediately
+                        #   - a suppression HOLDS discharge off for
+                        #     ANTICONFLICT_HOLD_S, then allows one retry.
+                        # The hold is what stops the flip-flop on a house wired
+                        # to the inverter's output: once idle, the battery covers
+                        # the house in self-use, the import disappears, and the
+                        # guard used to let discharge straight back in (156 rule
+                        # writes in two hours in the day-replay harness).
+                        # On a house wired on the GRID side (#239) idle covers
+                        # nothing — the import grows — so the hold kept the
+                        # battery idle all evening.  _anticonflict_idle_helped
+                        # watches the import after going idle and switches the
+                        # guard off when idle does not lower it.
+                        grid_power = None
+                        if desired_state == "discharging" and not self.anticonflict_idle_covers_house:
+                            pass   # idle does not cover this house: never suppress
+                        elif desired_state == "discharging" and time.time() < self._anticonflict_suppress_until_ts:
+                            if self._anticonflict_idle_helped(new_data) is False:
+                                self._anticonflict_suppress_until_ts = 0.0   # resume the sale
+                            else:
+                                _LOGGER.debug(
+                                    "Anti-conflict: discharge held off for %.0fs more",
+                                    self._anticonflict_suppress_until_ts - time.time())
+                                desired_state = "idle"
+                        elif desired_state == "discharging":
+                            if hasattr(self.TypeSpecificHandler, 'determine_grid_power'):
+                                grid_power = self.TypeSpecificHandler.determine_grid_power(new_data)
+                            if grid_power is not None and grid_power > ANTICONFLICT_SOFT_THRESHOLD_W:
+                                self._anticonflict_import_ticks += 1
+                                sustained = self._anticonflict_import_ticks >= ANTICONFLICT_MIN_TICKS
+                                large = grid_power > ANTICONFLICT_HARD_THRESHOLD_W
+                                if sustained or large:
+                                    _LOGGER.info(
+                                        "Anti-conflict: holding discharge off for %ds — grid "
+                                        "importing %.0fW while discharging (sustained=%d ticks, "
+                                        "large=%s); idle self-use may cover the house",
+                                        ANTICONFLICT_HOLD_S, grid_power,
+                                        self._anticonflict_import_ticks, large,
+                                    )
+                                    desired_state = "idle"
+                                    self._anticonflict_import_ticks = 0
+                                    self._anticonflict_suppress_until_ts = (
+                                        time.time() + ANTICONFLICT_HOLD_S
+                                    )
+                                    self._anticonflict_trip_import_w = grid_power
+                                    self._anticonflict_trip_ts = time.time()
+                                    self._anticonflict_idle_samples = []
+                                else:
+                                    _LOGGER.debug(
+                                        "Anti-conflict: tolerating brief import %.0fW "
+                                        "(tick %d/%d) — keeping discharge",
+                                        grid_power,
+                                        self._anticonflict_import_ticks,
+                                        ANTICONFLICT_MIN_TICKS,
+                                    )
+                            else:
+                                if self._anticonflict_import_ticks > 0:
+                                    _LOGGER.debug(
+                                        "Anti-conflict: import cleared (was %d ticks), "
+                                        "grid_power=%.0fW",
+                                        self._anticonflict_import_ticks,
+                                        grid_power if grid_power is not None else 0,
+                                    )
+                                self._anticonflict_import_ticks = 0
+                        else:
+                            # Not trying to discharge — reset the counter so a
+                            # past spike doesn't carry over into the next
+                            # discharge window.
+                            self._anticonflict_import_ticks = 0
+
+                        # Minimum charge commitment (anti flip-flop).
+                        # When we're charging and the schedule suddenly
+                        # wants idle, hold the charge until the commitment
+                        # is satisfied.  This kills the seconds-scale
+                        # charge→off storm that occurs when SOC hovers
+                        # near the reserve target and the marginal deficit
+                        # oscillates in and out of the plan each tick.
+                        MIN_CHARGE_SOC_GAIN = 5.0      # %
+                        MIN_CHARGE_DURATION_S = 900    # 15 min (one slot)
+                        _commit_opts = self.config_entry.options
+                        charge_max_pct = _commit_opts.get("battery_charge_max_level", 100)
+                        commit_grid_mode = _commit_opts.get("grid_mode", "off")
+                        if (self._current_energy_state == "charging"
+                                and desired_state == "idle"
+                                and commit_grid_mode in ("from_grid", "both")
+                                and battery_soc is not None
+                                and battery_soc < charge_max_pct
+                                and self._charge_commit_start_soc is not None):
+                            soc_gain = battery_soc - self._charge_commit_start_soc
+                            time_held = time.time() < self._charge_commit_until_ts
+                            if soc_gain < MIN_CHARGE_SOC_GAIN and time_held:
+                                _LOGGER.info(
+                                    "Charge commitment: holding charge (gain %.1f%% "
+                                    "< %.1f%%, %.0fs left) — preventing flip-flop",
+                                    soc_gain, MIN_CHARGE_SOC_GAIN,
+                                    self._charge_commit_until_ts - time.time(),
+                                )
+                                desired_state = "charging"
+
+                        _LOGGER.debug(
+                            "State decision: desired=%s, current=%s, soc=%s%%, "
+                            "price=%s, threshold=%s, grid_power=%s",
+                            desired_state, self._current_energy_state,
+                            f"{battery_soc:.1f}" if battery_soc is not None else "?",
+                            f"{self.current_price:.4f}" if self.current_price is not None else "?",
+                            f"{self.price_threshold:.4f}" if self.price_threshold is not None else "?",
+                            f"{grid_power:.0f}W" if grid_power is not None else "?",
+                        )
+
+                        if self.inverter_model in MONITOR_ONLY_MODELS:
+                            # Nothing to drive (const.MONITOR_ONLY_MODELS):
+                            # report self-use, never attempt a transition.
+                            self._current_energy_state = "idle"
+                        elif desired_state != self._current_energy_state:
+                            success = await self._transition_to_state(desired_state)
+                            if success:
+                                # Arm / disarm the charge commitment on the
+                                # transition edge so each charge episode is
+                                # a real block (anti flip-flop).
+                                if desired_state == "charging":
+                                    self._charge_commit_start_soc = battery_soc
+                                    self._charge_commit_until_ts = (
+                                        time.time() + MIN_CHARGE_DURATION_S
+                                    )
+                                else:
+                                    self._charge_commit_start_soc = None
+                                    self._charge_commit_until_ts = 0.0
+                                self._current_energy_state = desired_state
+                                self._last_state_change = now
+                            else:
+                                _LOGGER.warning(
+                                    "State transition to %s failed — will retry next cycle (inverter may still be in %s)",
+                                    desired_state, self._current_energy_state,
+                                )
+                        else:
+                            # No state change this cycle, but verify the
+                            # inverter hasn't silently dropped out of
+                            # Economic mode while we believe we're active.
+                            await self._ensure_economic_mode_when_active(new_data)
+                    else:
+                        _LOGGER.debug(
+                            "Cannot calculate price threshold: missing data (min=%s, avg=%s, max=%s)",
+                            self.min_price, self.avg_price, self.max_price
+                        )
+                        self.price_threshold = None
+                        await self._on_price_unusable()
             else:
                 self.current_price = None
                 self.price_threshold = None

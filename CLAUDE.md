@@ -223,7 +223,7 @@ this rule exists to prevent — don't.
 
 ### Before Concluding Any Work
 
-- Run `python -m pytest tests/` (must stay green; currently **1084**: 1081 pass + 3 documented skips; ~2.5 min serial, most of it the replays; `-n auto` ~40 s) — the whole
+- Run `python -m pytest tests/` (must stay green; currently **1268**: 1265 pass + 3 documented skips; ~2.5 min serial, most of it the replays; `-n auto` ~40 s; 13 of them run the cards in Node and skip without it) — the whole
   directory, not just `test_ems.py`.  A broken harness once stopped
   `test_coordinator.py` collecting entirely while the rest still said "passed";
   `tests/test_harness_integrity.py` now guards against that, but only if you run it.
@@ -279,12 +279,15 @@ custom_components/ha_felicity/
 ├── date.py                  # Date entities
 ├── time.py                  # Time entities
 └── frontend/
-    └── ha_felicity_ems.js   # LitElement EMS dashboard card (1671 lines)
+    ├── ha_felicity.js       # energy-flow card
+    ├── ha_felicity_ems.js   # LitElement EMS dashboard card
+    └── ha_felicity_lit.js   # Lit 3.3.3, bundled — the cards import it (no CDN, 8v)
 
 tests/
 ├── conftest.py              # Shared HA-free bootstrap: stubs HA/pymodbus, loads the
 │                            #   REAL const.py (never a hand-typed replica — see below)
-├── test_ems.py              # 323 tests for the pure EMS algorithm (greedy + MILP)
+├── test_ems.py              # 355 tests for the pure EMS algorithm (greedy + MILP)
+├── old_reduce_charge_spill.py # the pre-Dec-2026 spill pass, kept as the reference its rewrite is tested against
 ├── test_milp_solver_install.py # HiGHS installed at setup for MILP; a failed install never stops loading
 ├── test_lovelace_resources.py # each card registered once, whoever rewrote its URL (Marketplace)
 ├── test_coordinator.py      # Coordinator resilience (loaded against HA stubs)
@@ -304,6 +307,9 @@ tests/
 ├── test_plausibility.py     # #220 guard, judged by HA's own total_increasing sum rule
 ├── test_sensor_startup.py   # sensors show the first poll at once; energy counters restore
 ├── test_reconfigure_connection.py # change IP / serial port in place; tested before it is stored
+├── test_control_loop_audit.py # Dec 2026 audit, replayed: price outage, missed reads, failed writes (8v)
+├── test_cards_js.py         # the cards in Node (tests/card_harness.mjs); skips without node
+├── test_time_date_entities.py, test_number_voltage_range.py, test_sensor_recorder.py  # 8v
 ├── day_replay.py            # Day-replay HARNESS: real coordinator + fake clock/inverter/HA
 └── test_day_replay.py       # Replays: what actually reaches the inverter registers
 
@@ -628,6 +634,10 @@ inverter's rule 1 window is restrictive, the inverter silently ignores
 the enable command outside the window — the EMS plans to act, writes
 the register, and nothing happens.  The `rule1_window_warning` check
 surfaces this in the EMS card.
+
+*(Dec 2026, 8v: on T-REX-25/50 and IVGM the weekday mask is `eco_effectiveweek`,
+shared by all six rules — read for the warning, never written; `rule1_weekday =
+auto` does nothing there.)*
 
 **Rule 1 window warning** (`coordinator._check_rule1_window_conflict`):
 runs every cycle.  Builds the set of intended action slots (auto mode:
@@ -1320,6 +1330,8 @@ that is the evidence to act on.  **Still open:** `econ_rule_N_power` is signed p
 registers stay unmapped on purpose — mostly grid-code protection; the candidates
 if ever wanted are zero-export mode/power (0x2176/0x2177, read 2 / 0),
 charging mode PV-only/PV+grid (0x21B8, read 0), max AC power (0x21B9, read 0).
+
+*(Dec 2026: the service is admin-only and both services have a schema — 8v.)*
 
 **`ha_felicity.write_register` service — FIXED (Oct 2026, maintainer: "keep the
 service via write_type_specific_register").**  The service called
@@ -3778,6 +3790,285 @@ Pinned by `test_a_battery_at_min_soc_does_not_open_the_day_for_the_car` (both
 engines, today and tomorrow) and the scenario
 `ev_min_soc_all_day_waits_for_battery`; both fail on the old rule (MILP).
 
+### 8v. The December 2026 audit — what was fixed, what was not (27 Dec 2026)
+
+The maintainer asked for a check of the code for bugs, security and possible
+upgrades, then for every confirmed finding to be fixed.  "Confirmed" = shown
+by a replay, a script or a real-HA run; each fix below has a test that fails
+on the old code.  **Four choices in here are defaults taken without the
+maintainer; they are marked ⚠️ and are his to overrule.**
+
+**Control loop** (`coordinator.py`, `type_specific.py`; all pinned by the
+replays in `tests/test_control_loop_audit.py`):
+
+1. **No price → the inverter stayed in its last state.**  The whole control
+   block (plan, state decision, transition, self-heal) sits behind "the price
+   entity has a number and min / average / max".  When it did not, nothing
+   ended a running action: in replay a 30-minute charge override ran 2.5 h at
+   0.45 €/kWh (battery 65.6 % against 46.7 %).  Now `_on_price_unusable`:
+   after `PRICE_OUTAGE_GRACE_S` (300 s) a charging/discharging inverter goes
+   idle through `_transition_to_state("idle")`, one WARNING per outage, status
+   `no_price`.  ⚠️ **Default: idle after 5 minutes** — consistent with "price
+   unknown → idle" in `_determine_energy_state`; a short outage (the price
+   integration reloading) changes nothing.
+2. **`except ValueError` around the whole control block.**  It was meant for
+   `float(price_state.state)` and swallowed every `ValueError` raised in the
+   planner or the state decision, without a log line.  A slot override keyed
+   `"abc"` (the service took any JSON, and it was persisted in the options)
+   froze the inverter in its last state for as long as it stayed stored.
+   Now: the try covers the conversion only; `_run_plan_step` catches a
+   planner failure, logs the traceback (same error at most once per
+   `PLANNER_ERROR_LOG_INTERVAL_S`, 10 min), clears the plan and the load
+   schedule, sets status `error`, and `_determine_energy_state` returns idle
+   while `_planner_error` is set; `sanitize_slot_overrides` cleans overrides
+   on every assignment (the `slot_overrides` property), and
+   `ems.merge_slot_overrides` skips a malformed entry.
+3. **A missed read was a reading.**  `determine_max_amperage` defaulted a
+   missing phase current to 0.0 A, so one poll without that register group
+   made safe power put a throttled battery back to the Power Level (27.5 A on
+   an 18 A limit in replay); a missed SOC read was "SOC unknown → idle", which
+   switched a running charge off and on.  Now both accessors return None when
+   nothing was read (safe power then does nothing at all that poll), and
+   `_soc_or_last_good` uses the last SOC read for `max(SOC_HOLD_MIN_S = 60 s,
+   3 polls)`.  The staleness guard still counts from the last poll that read
+   a SOC.
+4. **T-REX-5/6/10 Operating Mode "Backup" was written as Economic.**  The
+   entity's write went through the EMS's enable→mode translation (1 and 2
+   both mean Economic there).  `write_type_specific_register("operating_mode",
+   v)` now writes `v`; the transition calls `apply_rule1_mode(enable_value)`
+   and writes what it always wrote.  While the EMS is active the self-heal
+   still returns the mode to Economic — by design.
+5. **`rule1_weekday = auto` and the rule-1 window warning on T-REX-25/50 /
+   IVGM** used `econ_rule_1_effective_week`, a key those maps do not have
+   (theirs is `eco_effectiveweek`, ONE mask for all six rules): an ERROR
+   every poll, nothing written, and the window check returned early — time
+   window included.  Now the mask is READ through the model's key
+   (`TypeSpecificHandler.rule1_weekday_register`), the check runs on every
+   model, and ⚠️ **the mask is NOT written on those models** ("don't start
+   writing a register nobody wrote"; on IVGM it is read-only on purpose and
+   its bit order is unknown — a restricted mask is reported without naming
+   days).  `auto` says so once per session.  **Visible consequence: T-REX-25/50
+   and IVGM owners whose rule 1 window is restrictive (an IVGM-15K's factory
+   window was 00:00–08:00) now get the banner the T-REX-5/10 always had.**
+   Whether those inverters really ignore rule 1 outside its window is the
+   same assumption `rule1_time_window = auto` already acts on there.  The
+   WARNING is logged once a day per window instead of every poll.
+6. **Flexible loads followed a stale plan.**  `_flex_load_scheduled` is
+   written only by the auto plan; after a switch to manual price mode the
+   loads kept following the last auto plan's slot numbers, every day.  Loads
+   are scheduled in auto mode only: the manual schedule clears it, and a load
+   schedule is dropped when its day ends without a new plan
+   (`_flex_load_schedule_day`).  EV Boost is unaffected.
+7. **A failed safe-power cut was recorded as applied** and started the 30 s
+   settle wait with the phase still over its limit.
+   `_handle_econ_rule_1_power` returned True whatever the write did; it now
+   returns True / None (this model's write failed) / False (not handled), and
+   the dispatcher no longer falls back to a raw write after a failed one
+   (that put the unconverted WATT value into a T-REX-25/50 kW register).
+8. **Read groups were split for good by a link drop in the middle of a
+   poll** (a dozen short outages: 37 → 44 groups on a T-REX-10).  The run of
+   silent reads on which a poll is given up is now the link's
+   (`_groups_to_adapt`) unless the same groups were given up in the previous
+   poll too.  A silent tail of one or two reads in a poll that completes
+   still counts against the group — the 8d tests need that (the T-REX-5 ECO
+   block is the last group of its map).
+9. **A held override said it was running.**  A sell override at or below the
+   reserve is not executed (unchanged) and the card said "Manual override:
+   discharge this slot".  It now says "… discharge held — battery at the
+   reserve (N %)".  ⚠️ **Default: text only** — whether an override should
+   sell below the reserve is the maintainer's call.
+
+**Not fixed — C7's deviation correction does not engage.**  The reference it
+compares with (`_backend_soc_trajectory[slot]`) is replaced by every re-plan,
+and a moving SOC is what triggers the re-plan: 0 of 1440 polls with 6 kW
+unplanned for 4 h.  A reference kept across re-plans was built and NOT shipped:
+it engaged on replays with no unplanned load at all (a sunny day whose
+forecast curve differs from the sky: 38 times; a throttled charge; an
+EMS-scheduled car: 112-116), and no existing test would have caught the extra
+buying.  "SOC behind a plan" is not a usable trigger; it needs a measure of
+consumption itself (house-load power against the profile, in self-use), i.e.
+a per-model load-power accessor — a design decision.
+
+**Scheduler** (`ems.py`, `milp.py`; `tests/test_ems.py` from
+`TestMakeRoomFlagKeepsTheReshopCeiling` on, and seven new simulator
+scenarios — every scenario that existed before gives byte-identical output):
+
+1. **`discharge_to_make_room_for_negative_price` removed greedy's re-shop
+   price ceiling.**  The flag keeps `_schedule_from_grid` going when nothing
+   was selected for today (for its discharges); `_fill_charge_to_deficit`
+   then ran with no ceiling (`max` of an empty selection) and bought today's
+   dear slots — 14:00–17:00 at 0.45 on a day the selector had left to a cheap
+   tomorrow.  No selection → no re-shop.  The flag changes nothing on a day
+   without negative prices.  Scenario `make_room_flag_no_dear_reshop`.
+2. **Reserve above Max SOC** (e.g. reserve 90 %, Max SOC 80 %): charging
+   stops at Max SOC, so the deficit could never close — greedy booked the
+   current slot as "charge" on every re-plan (the battery did nothing, a
+   smart flexible load switched on with it).  `_charge_target_kwh` caps the
+   reserve AS FAR AS THE DEFICIT USES IT (from_grid, both, tomorrow's side,
+   available-info).  The reported `reserve_target_pct`, the sell floor and
+   the discharge floor stay what the user set.
+3. **MILP extraction kept one charge window on a two-cycle day.**  The
+   discrete extraction caps today's charge at ONE battery of room, cheapest
+   first.  On a small battery with a cheap night AND a cheaper midday and a
+   dear morning between them, that kept the midday and dropped the night —
+   at every re-plan, since a battery at its floor has the same room each
+   time (replayed day: 7.88 against greedy's 7.37).  When the LP's charge for
+   today exceeds one battery of room, today is now cut where the LP's own SOC
+   is down at Min SOC and each stretch gets the old rule with the room at its
+   start; a day that fits one battery is extracted exactly as before.
+   Replayed: 5.52.  **Residual:** the final plan on that case is night slot
+   2 + midday 12-14, not 2-3 + 12-13 — the spill pass moves slot 3 (it
+   simulates the battery down to 0 kWh, not Min SOC).  In execution the
+   running slot never moves, so both night slots do charge.
+4. **`_reduce_charge_spill` was ~cubic** (every candidate move re-simulated
+   the whole day: 32,257 day simulations and 1.1 s per plan on a flat tariff
+   with 33 charge slots, on every re-plan).  Rewritten on partial
+   simulations: 0.033 s.  ⚠️ **One rule was ADDED, so it is not purely "same
+   results"**: a move must still save money once the grid the house draws at
+   an empty battery is counted.  Without it the pass undid (3): it moved a
+   0.05 night charge to a 0.04 midday slot ("a cent cheaper") and left the
+   0.40 morning on the grid.  The old function is kept verbatim in
+   `tests/old_reduce_charge_spill.py`; the rewrite equals "old + the rule" on
+   2,588 fuzzed calls (0 differ) and differs from the shipped old one on 48
+   of them — the rule's effect.  An early exit on "no PV spill in the
+   baseline" was NOT taken: the MILP relies on this pass to move a dear slot
+   into a cheap window without PV
+   (`test_below_the_floor_it_charges_in_the_cheap_slots_later_today`).
+5. **MILP charged in `to_grid`** with `charge_to_full_on_negative_price` on
+   (the post-solve forcing ignored `allow_charge`).  Now only in modes that
+   may charge, as greedy.  ⚠️ **Default taken: sell-only never charges.**
+6. **One passing `OSError` switched MILP off until restart.**  Only a solver
+   program that is missing or cannot be executed (`FileNotFoundError`,
+   `PermissionError`, ENOENT / EACCES / ENOEXEC) marks a solver broken; any
+   other OSError (out of memory, a full temp directory) is one failed solve —
+   greedy for that run, `milp_status` "degraded".
+7. **The free `spill` variable.**  It could discard GRID energy, which pays at
+   a negative price: a full battery came out as "charge".  It is now bounded
+   by the slot's PV surplus beyond the house's use.  A battery ABOVE Max SOC
+   (the sun charges past the grid ceiling) keeps its energy: the SOC ceiling
+   starts at the real SOC and falls with the house's own use, and nothing is
+   bought until it is at Max SOC (constants, no extra binaries).  Max SOC set
+   below Min SOC (the entities allow 30 % / 70 %): Min SOC wins — that model
+   was genuinely infeasible.  **Bundled CBC 2.10.3 calls a feasible model
+   "Infeasible" on about 1 input in 1,000** (its preprocessing; it did so
+   before this change too): a CBC "Infeasible" is solved once more with
+   `preprocess off`.  Fuzz: 0 fallbacks.  HiGHS was not available to check
+   here; the retry is CBC-only.  Residual: a full battery can still show a
+   charge slot where the charge only covers the house's draw in that slot.
+8. **Trajectory below Min SOC**: a battery below Min SOC was drawn jumping to
+   Min SOC in the first slot with nothing charging (today, and at the start
+   of tomorrow).  It now stays at its real level until a planned charge
+   raises it — the display matching "no forced charge at Min SOC".
+9. **Bad input no longer raises**: a `None` in tomorrow's prices with a
+   flexible load enabled (TypeError in the overlay's sort); efficiency ≤ 0
+   (a damaged option — no plan, and the reason says so); a malformed slot
+   override in `merge_slot_overrides`.
+
+**Not done:** the Tomorrow tab's preview still re-decides tomorrow's slots
+(`_compute_tomorrow_schedule`) instead of showing the selector's — passing
+the selector's slots in changed a pinned expectation and the preview's own
+overflow validation dropped them again.  Also seen, untouched: greedy plans
+one fill per day on the two-window day (its deficit model); "Solar fills
+battery to N %" appears as the reason with no PV at all; string-keyed
+`pv_hourly_kwh` raises in `_calculate_pv_confidence`.
+
+**Entities and cards:**
+
+- **Time/date entities**: a register holding no valid time/date (24:00,
+  0xFFFF, month 0) made `native_value` return the raw int; HA calls
+  `.isoformat()` on it, which raised on every poll inside the coordinator's
+  listener loop, so every entity registered after it stopped updating (shown
+  on real HA 2025.6).  Now None, and a value picked in HA is always written —
+  that is how the register is repaired (the old code refused that write).
+  `tests/test_time_date_entities.py`.
+- **Voltage range** (`number.py`): `voltage_level` / `discharge_min_voltage`
+  switch range by battery class (≥ 300 V = high-voltage) and clamp the STORED
+  option.  One poll of 3276.7 V turned 58/50 into 300/300 and the next normal
+  poll into 60/60 — a 60 V discharge floor from then on.  The class changes
+  only after `VOLTAGE_CLASS_CONFIRM_POLLS` (3) polls in a row agree; readings
+  ≤ 0 or > 1000 V are not counted (the plausibility guard does not cover
+  volts).  `tests/test_number_voltage_range.py`.
+- **EMS card**: overrides sent to the backend are kept (`_pendingOverrides`)
+  until the backend attribute equals them, 60 s pass or the call fails — a
+  second range marked before the next poll used to be sent without the first.
+  The Grid Mode dropdown clears its preview override after 3 s like the other
+  controls (it pinned the card to the client simulation until reload).
+- **Energy-flow card**: on an equal-length match the `sensor.` entity wins
+  (`number.<title>_battery_capacity`, the kWh setting, ties with the SOC
+  sensor on EVERY model — registry order decided what the SOC tile showed);
+  an entity without a number shows "—" instead of "NaN W"; the advanced-mode
+  section selector is removed (its three other sections were never rendered
+  and blanked the card, the write path behind it was unreachable).
+  `test_card_contract.py` now builds each model's entity list by running
+  every platform's real `async_setup_entry`, so settings, buttons and
+  time/date entities are part of the tie check.
+- **Lit is vendored**: both cards imported `https://unpkg.com/lit?module` —
+  unpinned third-party code inside the HA frontend, and no cards without
+  internet.  `frontend/ha_felicity_lit.js` is lit 3.3.3 bundled with esbuild
+  (its first line: version, BSD-3-Clause, the rebuild command); both cards
+  import `./ha_felicity_lit.js`, which resolves under `/local/community/…`
+  and `/hacsfiles/…`, with or without a query string.  ⚠️ **The file must sit
+  next to the cards**: `async_install_frontend_resource` copies every `.js`
+  of `frontend/`.  Checked in headless Chromium with all non-local requests
+  blocked (both elements defined, no console errors, the EMS canvas painted).
+  `tests/test_cards_js.py` (13 of its 15 tests need Node and skip without it;
+  CI's runner has Node) and `tests/card_harness.mjs`.
+- **`monetary` only on prices** (`sensor.py`): the slot counts and kWh
+  figures of the price-data sensors carried it, so the frontend formatted
+  "kWh" as a currency code.
+- **Recorder**: `schedule_status` keeps `slot_schedule`,
+  `slot_schedule_tomorrow`, `sim_params`, `soc_history`,
+  `flex_load_schedule`, `flex_load_schedule_tomorrow` out of the recorder
+  (`_unrecorded_attributes`; 8-13 KB rewritten at every SOC step, and above
+  16 KB the recorder stores none), `energy_state` its two lists.  The cards
+  read them live; their only history query is `energy_state` with
+  `no_attributes` (a test pins that).  ⚠️ If a card ever reads attributes
+  from history, revisit the list.  `tests/test_sensor_recorder.py`.
+
+**Setup, services, packaging** (`__init__.py`, `config_flow.py`):
+
+- **`write_register` is an admin service with a schema; `set_slot_overrides`
+  has a schema.**  Neither had one, and any HA user could write a raw
+  register.  Automations and scripts are unaffected (no user → the admin
+  check passes).  **No bounds check on the value, on purpose**: the service
+  is the maintainer's raw write path, and for the special-cased keys the
+  map's min/max are in other units than the service takes (rule-1 power on
+  T-REX-25/50: watts in, kW in the map).  Still true: on T-REX-25/50/IVGM a
+  service call with key `operating_mode` or `econ_rule_1_enable` runs the
+  EMS's handler (several registers), not a single write.
+- **One entry per inverter**: the setup steps abort when an entry with the
+  same host + port + slave id (or serial port + slave id) exists — a second
+  entry was a second control loop on the same Rule 1.  The abort sits BEFORE
+  the step's try (inside it, `AbortFlow` would be caught as "unknown").
+- **pyserial**: imported lazily (`config_flow._list_serial_ports`) — the
+  module-level import made the TCP setup, the reconfigure step and the
+  options flow fail to load without it — and declared in the manifest
+  (pymodbus does not pull it in; `AsyncModbusSerialClient` raises without
+  it).  HA's developer blog (April 2026) asks integrations to move from
+  pyserial to serialx; only pyserial-asyncio is blocked from 2026.7.
+- `await client.close()` in the two connection tests (`close()` is
+  synchronous in pymodbus 3.x → a TypeError swallowed at debug on every
+  test); the dead `async_update_options` is removed.
+- CI runs Python 3.13 (HA 2026.x needs ≥ 3.13; it was 3.12); the duplicate
+  non-dot `pre-commit-config.yaml` is removed and the hook's ruff pin is the
+  CI's (0.16.7).
+
+**Confirmed or traced, deliberately NOT changed — each needs the maintainer
+or evidence:**
+
+- **PuLP 4**: `LpVariable(lowBound=…)` and `PULP_CBC_CMD` are gone in 4.x (14
+  test_ems failures under 4.4.0, `tools/check_milp.py` too).  The `<4.0` pin
+  stays; MILP needs a port before it can be lifted.
+- **DST days**: `_current_slot_index` assumes 24 h; what the price list looks
+  like on a 23/25-hour day was not verified.  **Process vs HA time zone**:
+  `datetime.now()` (19 uses) is the process's zone — traced, not seen wrong.
+- **T-REX-25/50 number entities** have no whole-number step while the write
+  truncates, and the T-REX-50's ECO power is capped at 25 kW; **duplicate
+  display names** and a kVA unit on those maps.  Frozen / unmeasured maps.
+- No translations (`strings.json`); pymodbus has no upper bound (HA pins its
+  own pymodbus in the same interpreter, so a bound here can only break
+  loading).
+
 ### 9. `working_mode` (4353) is a STATUS register, not a settable mode — FIXED
 TREX-5/10 register 4353 ("Working Mode": Power On / Standby / Bypass /
 Off-grid / Fault / Line / PV Charge) is the inverter's **running-status
@@ -4000,7 +4291,13 @@ attribute dict (with 96-slot arrays, hourly PV/consumption maps, SOC
 history) on every HA state read — fixes a `helpers/entity.py:1214` slow-
 update warning.
 
-#### C7. Consumption Deviation Correction — IMPLEMENTED
+#### C7. Consumption Deviation Correction — IMPLEMENTED, BUT DOES NOT ENGAGE (Dec 2026 audit, 8v)
+
+⚠️ **The mechanism below is in the code and its ems-side tests pass, but in the
+running system it never fires**: the trajectory it compares with is replaced
+by every re-plan, and a moving SOC is what triggers the re-plan.  See 8v for
+what was tried and why it was not shipped.  Do not rely on it.
+
 When an unexpected load (car charger, oven, EV) drains the battery faster
 than the 7-day consumption profile predicted, the algorithm now detects the
 deviation and adds compensating charge slots.  Compares the previous
@@ -4357,7 +4654,7 @@ in the solver (loads as decision variables, not just overlays).
 
 ## Testing
 
-Tests are in `tests/` (**1084 tests**: 1081 pass, 3 skip — the card-contract exemptions for the two monitor-only models; 1,379 of the former total were `test_planner.py`, removed with the exact planner). `test_ems.py` (323) imports `ems.py` directly — bypassing HA dependencies — and tests the pure scheduling functions. `test_coordinator.py` and `test_select.py` load their HA-dependent modules against the stubs in `tests/conftest.py`. Install with `pip install -r requirements-test.txt`; **Home Assistant is deliberately NOT a test dependency**.
+Tests are in `tests/` (**1268 tests**: 1265 pass, 3 skip — the card-contract exemptions for the two monitor-only models; 1,379 of the former total were `test_planner.py`, removed with the exact planner). `test_ems.py` (355) imports `ems.py` directly — bypassing HA dependencies — and tests the pure scheduling functions. `test_coordinator.py` and `test_select.py` load their HA-dependent modules against the stubs in `tests/conftest.py`. Install with `pip install -r requirements-test.txt`; **Home Assistant is deliberately NOT a test dependency**.
 
 ```bash
 # Run all tests
@@ -4507,7 +4804,7 @@ the free Actions minutes ran out).**  Both workflows (`ci.yml`,
   merges untested.  `manifest.json` is deliberately NOT ignored
   (`test_milp_solver_install` reads it; hassfest checks it).
 CI also caches pip, installs once, runs pytest with **`-n auto`**
-(pytest-xdist, in `requirements-test.txt`: same 1081 + 3, ~2.5 min → ~40 s on
+(pytest-xdist, in `requirements-test.txt`: same 1265 + 3, ~2.5 min → ~40 s on
 four cores), and has no setup-node step (the runner ships Node; there is no
 package.json).  A docs-only PR gets no CI run — if branch protection ever
 requires these checks, such a PR waits for them.

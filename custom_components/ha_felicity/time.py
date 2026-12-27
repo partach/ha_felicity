@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import time
 
 from homeassistant.components.time import TimeEntity
 from homeassistant.config_entries import ConfigEntry
@@ -49,7 +50,6 @@ class HA_FelicityTime(CoordinatorEntity, TimeEntity):
         self._info = info
         self._attr_unique_id = f"{entry.entry_id}_{key}"
         self._attr_name = f"{entry.title} {info['name']}"
-        self._time_error = False 
 
     @property
     def native_value(self):
@@ -57,25 +57,22 @@ class HA_FelicityTime(CoordinatorEntity, TimeEntity):
         if raw is None:
             return None
         # currently only time8bit exist so we assume that setup
-        hours = raw >> 8
-        minutes = raw & 0xFF
-        theTime = raw
-        from datetime import time
+        # A register that is not a time (24:00, 0xFFFF) reads as "no value".
+        # Returning the raw int made HA call .isoformat() on it, which raised
+        # on every poll and stopped the entities updated after this one.
         try:
-           theTime = time(hour=hours, minute=minutes)
-           self._time_error = False
-        except Exception as err:
-           self._time_error = True
-           _LOGGER.debug("Failed to interpret time of register with error:%s, returning raw value: %s", err, theTime)  
-        return theTime
+            return time(hour=raw >> 8, minute=raw & 0xFF)
+        except (TypeError, ValueError) as err:
+            _LOGGER.debug("Register %s holds no valid time (raw %s): %s", self._key, raw, err)
+            return None
 
     async def async_set_value(self, value) -> None:
-        # value is datetime.time
+        # value is datetime.time from HA's own picker, so it is always valid:
+        # written whatever the register holds now, which is how an undecodable
+        # register is repaired from HA.
         try:
-            if not self._time_error: # only write if the value makes sense
-                #   we let the write_type_specific_register take care of special treatment? Not yet as we only have on type atm
-               packed = (value.hour << 8) | value.minute
-               await self.coordinator.TypeSpecificHandler.write_type_specific_register(self._key, packed)
+            packed = (value.hour << 8) | value.minute
+            await self.coordinator.TypeSpecificHandler.write_type_specific_register(self._key, packed)
             await self.coordinator.async_request_refresh()
         except Exception as err:
-            _LOGGER.error("Failed to set time for %s: %s", self._key, err)        
+            _LOGGER.error("Failed to set time for %s: %s", self._key, err)

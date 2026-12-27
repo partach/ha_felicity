@@ -68,6 +68,7 @@ for _mod in (
     "homeassistant.helpers",
     "homeassistant.helpers.entity",
     "homeassistant.helpers.entity_registry",
+    "homeassistant.helpers.service",
     "homeassistant.helpers.storage",
     "homeassistant.helpers.update_coordinator",
     "pymodbus",

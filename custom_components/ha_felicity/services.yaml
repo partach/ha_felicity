@@ -1,6 +1,6 @@
 write_register:
   name: Write Register
-  description: Write a value to a specific register on the Felicity inverter, through the same path as the register's own entity. Refused on monitoring-only models.
+  description: Write a value to a specific register on the Felicity inverter, through the same path as the register's own entity. Administrators only (automations and scripts are unaffected). Refused on monitoring-only models.
   target:
     entity:
       integration: ha_felicity

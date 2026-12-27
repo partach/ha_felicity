@@ -3,7 +3,6 @@
 import logging
 from typing import Any
 
-import serial.tools.list_ports
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.components.sensor import SensorDeviceClass
@@ -57,6 +56,24 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _list_serial_ports() -> list:
+    """The serial ports pyserial can see (blocking; run it in the executor).
+
+    pyserial is imported HERE, not at module level: this module also holds the
+    TCP setup, the reconfigure step and the options flow, and a module-level
+    `import serial` made all of them fail to load on an installation without
+    pyserial.  Without it the list is empty and a serial setup cannot proceed.
+    """
+    try:
+        from serial.tools import list_ports
+    except ImportError:
+        _LOGGER.warning(
+            "pyserial is not installed — no serial ports can be listed; "
+            "a TCP connection can still be set up")
+        return []
+    return list(list_ports.comports())
 
 
 class HA_FelicityConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -255,7 +272,7 @@ class HA_FelicityConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors = {}
 
         # Discover serial ports
-        ports = await self.hass.async_add_executor_job(serial.tools.list_ports.comports)
+        ports = await self.hass.async_add_executor_job(_list_serial_ports)
         port_options = [
             selector.SelectOptionDict(
                 value=port.device,
@@ -298,6 +315,13 @@ class HA_FelicityConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
         if user_input is not None:
+            # One entry per inverter: a second entry for the same port and
+            # slave id would be a second control loop writing the same Rule 1.
+            # Before the try — the abort must not be caught as "unknown".
+            self._async_abort_entries_match({
+                CONF_SERIAL_PORT: user_input[CONF_SERIAL_PORT],
+                CONF_SLAVE_ID: user_input[CONF_SLAVE_ID],
+            })
             try:
                 # Merge data from previous step if we stored it, or just rely on defaults/hidden fields if simpler.
                 # Here we reconstruct the full config.
@@ -353,6 +377,13 @@ class HA_FelicityConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
         if user_input is not None:
+            # One entry per inverter (several inverters behind one gateway
+            # differ in slave id).  Before the try, as in the serial step.
+            self._async_abort_entries_match({
+                CONF_HOST: user_input[CONF_HOST],
+                CONF_PORT: user_input[CONF_PORT],
+                CONF_SLAVE_ID: user_input[CONF_SLAVE_ID],
+            })
             try:
                 final_data = {
                     CONF_CONNECTION_TYPE: CONNECTION_TYPE_TCP,
@@ -469,7 +500,7 @@ class HA_FelicityConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         by-id path, or an adapter unplugged right now), and a path can be
         typed, so the form never forces a different port.
         """
-        ports = await self.hass.async_add_executor_job(serial.tools.list_ports.comports)
+        ports = await self.hass.async_add_executor_job(_list_serial_ports)
         port_options = [
             selector.SelectOptionDict(
                 value=port.device,
@@ -545,7 +576,7 @@ class HA_FelicityConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         finally:
             if client is not None:
                 try:
-                    await client.close()
+                    client.close()  # synchronous in pymodbus 3.x
                 except Exception as err:
                     _LOGGER.debug("Error closing Modbus Serial client: %s", err)
 
@@ -581,7 +612,7 @@ class HA_FelicityConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         finally:
             if client is not None:
                 try:
-                    await client.close()
+                    client.close()  # synchronous in pymodbus 3.x
                 except Exception as err:
                     _LOGGER.debug("Error closing Modbus TCP client: %s", err)
 
