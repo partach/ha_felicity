@@ -1,4 +1,8 @@
-import { LitElement, html, css } from "https://unpkg.com/lit?module";
+import { LitElement, html, css } from "./ha_felicity_lit.js";
+
+// How long overrides sent to the backend may stay unconfirmed before the card
+// takes the backend's version again (a call that failed without an error).
+const OVERRIDE_CONFIRM_TIMEOUT_MS = 60000;
 
 class FelicityEMSCard extends LitElement {
   static get properties() {
@@ -30,6 +34,7 @@ class FelicityEMSCard extends LitElement {
     this._lastHistoryFetch = 0;   // timestamp of last history fetch
     this._slotOverrides = { today: {}, tomorrow: {} };  // manual slot overrides
     this._pendingClick = null;     // { slotIdx, action, day } — first click of two-click selection
+    this._pendingOverrides = null; // { json, sentAt } — sent, not yet shown by the backend
     this._showAdvanced = false;     // advanced controls hidden by default
     this._showLoads = false;        // flexible-loads panel folded by default
     // PV overlay on by default; remember the user's choice across reloads.
@@ -93,6 +98,16 @@ class FelicityEMSCard extends LitElement {
       const newToday = backendOverrides.today || {};
       const newTomorrow = backendOverrides.tomorrow || {};
       const backendJson = JSON.stringify({ today: newToday, tomorrow: newTomorrow });
+      // The backend shows new overrides only after its next poll.  Until then
+      // its attribute is the OLD set: taking it would undo what the user just
+      // marked, and a second range marked in that gap was sent without the
+      // first, which was then lost for good.
+      const pending = this._pendingOverrides;
+      if (pending) {
+        const waited = Date.now() - pending.sentAt;
+        if (backendJson !== pending.json && waited < OVERRIDE_CONFIRM_TIMEOUT_MS) return;
+        this._pendingOverrides = null;
+      }
       const localJson = JSON.stringify(this._slotOverrides);
       if (backendJson !== localJson) {
         this._slotOverrides = { today: newToday, tomorrow: newTomorrow };
@@ -1879,13 +1894,22 @@ class FelicityEMSCard extends LitElement {
     // Persist overrides to the coordinator via a HA service call
     const eid = this._getEntityId("schedule_status");
     if (!eid || !this.hass) return;
+    const sent = {
+      today: this._slotOverrides.today || {},
+      tomorrow: this._slotOverrides.tomorrow || {},
+    };
+    // Set before the call: the next hass update can arrive while it is in flight.
+    const pending = { json: JSON.stringify(sent), sentAt: Date.now() };
+    this._pendingOverrides = pending;
     try {
       await this.hass.callService("ha_felicity", "set_slot_overrides", {
         entity_id: eid,
-        overrides: JSON.stringify(this._slotOverrides),
+        overrides: pending.json,
       });
     } catch (err) {
       console.warn("Failed to persist slot overrides:", err);
+      // Not stored: show the backend's overrides again (unless a newer call replaced this one).
+      if (this._pendingOverrides === pending) this._pendingOverrides = null;
     }
   }
 
@@ -2272,6 +2296,15 @@ class FelicityEMSCard extends LitElement {
           this._setSelect("ems_strategy", "custom");
           this._drawSlotTimeline();
           this.requestUpdate();
+          // Clear the preview override once HA state has caught up.  It was
+          // never cleared here, which kept the card on its own simulation
+          // instead of the backend's schedule until the page was reloaded.
+          setTimeout(() => {
+            this._simOverrides = { ...this._simOverrides };
+            delete this._simOverrides.gridMode;
+            this._drawSlotTimeline();
+            this.requestUpdate();
+          }, 3000);
         }}>
           ${options.map((o) => html`<option value="${o}" ?selected=${o === current}>${o}</option>`)}
         </select>

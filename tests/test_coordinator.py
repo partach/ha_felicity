@@ -497,6 +497,7 @@ class TestGridModeOffNeverWrites:
         coord.price_threshold = None
         coord.TypeSpecificHandler = MagicMock()
         coord.TypeSpecificHandler.write_type_specific_register = AsyncMock(return_value=True)
+        coord.TypeSpecificHandler.apply_rule1_mode = AsyncMock(return_value=True)
         coord.data = {"econ_rule_1_start_time": 5, "econ_rule_1_stop_time": 5,
                       "econ_rule_1_effective_week": 1}
         return coord

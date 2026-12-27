@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import date
 
 from homeassistant.components.date import DateEntity
 from homeassistant.config_entries import ConfigEntry
@@ -48,7 +49,6 @@ class HA_FelicityDate(CoordinatorEntity, DateEntity):
         self._info = info
         self._attr_unique_id = f"{entry.entry_id}_{key}"
         self._attr_name = f"{entry.title} {info['name']}"
-        self._date_error = False 
 
     @property
     def native_value(self):
@@ -56,26 +56,23 @@ class HA_FelicityDate(CoordinatorEntity, DateEntity):
         if raw is None:
             return None
         # currently only date8bit exist so we assume that setup
-        month = raw >> 8
-        day = raw & 0xFF
-        theDate = raw
-        from datetime import date
+        # A register that is not a date in this year (0, month 13, 29 Feb in a
+        # non-leap year) reads as "no value".  Returning the raw int made HA
+        # call .isoformat() on it, which raised on every poll and stopped the
+        # entities updated after this one.
         try:
-           current_year = date.today().year 
-           theDate = date(year=current_year, month=month, day=day)
-           self._date_error = False
-        except Exception as err:
-           self._date_error = True
-           _LOGGER.debug("Failed to interpret date of register with error:%s, returning raw value: %s", err, theDate)  
-        return theDate
+            return date(year=date.today().year, month=raw >> 8, day=raw & 0xFF)
+        except (TypeError, ValueError) as err:
+            _LOGGER.debug("Register %s holds no valid date (raw %s): %s", self._key, raw, err)
+            return None
 
     async def async_set_value(self, value) -> None:
+        # value is datetime.date from HA's own picker, so it is always valid:
+        # written whatever the register holds now, which is how an undecodable
+        # register is repaired from HA.
         try:
-            # value is datetime.date
-            if not self._date_error:
-                #   we let the write_type_specific_register take care of special treatment? Not yet as we only have on type atm
-                packed = (value.month << 8) | value.day
-                await self.coordinator.TypeSpecificHandler.write_type_specific_register(self._key, packed)
+            packed = (value.month << 8) | value.day
+            await self.coordinator.TypeSpecificHandler.write_type_specific_register(self._key, packed)
             await self.coordinator.async_request_refresh()
         except Exception as err:
-            _LOGGER.error("Failed to set date for %s: %s", self._key, err)        
+            _LOGGER.error("Failed to set date for %s: %s", self._key, err)

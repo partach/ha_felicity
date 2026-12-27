@@ -92,6 +92,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
 class HA_FelicityScheduleStatusSensor(CoordinatorEntity, SensorEntity):
     """Sensor showing EMS schedule optimization status."""
 
+    # Kept out of the recorder: the per-slot lists and the simulation inputs are
+    # 8-13 KB together and change with every SOC step, so each change stored
+    # another copy (the recorder's limit is 16 KB, beyond which it stores none).
+    # The EMS card reads them from the live state only; its one history query
+    # (energy_state) asks for no attributes.  Top-level keys only.
+    _unrecorded_attributes = frozenset({
+        "slot_schedule",
+        "slot_schedule_tomorrow",
+        "sim_params",
+        "soc_history",
+        "flex_load_schedule",
+        "flex_load_schedule_tomorrow",
+    })
+
     def __init__(self, coordinator, entry):
         super().__init__(coordinator)
         self._attr_name = f"{entry.title} Schedule Status"
@@ -329,7 +343,12 @@ class HA_FelicityChargeLikelihoodSensor(CoordinatorEntity, SensorEntity):
 
 class HA_FelicityEnergyStateSensor(CoordinatorEntity, SensorEntity):
     """Sensor showing current energy management state."""
-    
+
+    # The two lists in get_energy_state_info() are kept out of the recorder
+    # (see schedule_status); the state itself, which the EMS card reads from
+    # history, and the scalar attributes are still recorded.
+    _unrecorded_attributes = frozenset({"soc_history", "consumption_hourly_profile"})
+
     def __init__(self, coordinator, entry):
         super().__init__(coordinator)
         self._attr_name = f"{entry.title} Energy State"
@@ -531,7 +550,10 @@ class HA_FelicityNordpoolSensor(CoordinatorEntity, SensorEntity):
         self._attr_name = f"{coordinator.config_entry.title} {name}"
         self._attr_unique_id = f"{coordinator.config_entry.entry_id}_{key}"
         self._attr_native_unit_of_measurement = unit
-        self._attr_device_class = "monetary"
+        # Only a price is money.  The slot counts and kWh figures of this class
+        # carried "monetary" too, which makes the frontend format the unit as a
+        # currency code ("KWH 12.30").
+        self._attr_device_class = "monetary" if (unit or "").endswith("/kWh") else None
         self._attr_state_class = None
         self._attr_entity_category = EntityCategory.DIAGNOSTIC
 

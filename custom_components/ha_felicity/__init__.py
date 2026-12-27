@@ -1,12 +1,15 @@
 """The Felicity integration."""
+import json
 import logging
 import os
 import shutil
 
+import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.service import async_register_admin_service
 from pymodbus.client import AsyncModbusSerialClient, AsyncModbusTcpClient
 
 from .const import (
@@ -50,14 +53,21 @@ async def async_install_frontend_resource(hass: HomeAssistant):
                 _LOGGER.debug("Creating directory: %s", target_dir)
                 os.makedirs(target_dir, exist_ok=True)
 
-            for js_file in ("ha_felicity.js", "ha_felicity_ems.js"):
-                source_path = hass.config.path("custom_components", DOMAIN, "frontend", js_file)
+            # Every .js file: the two cards and the Lit bundle they import
+            # from their own folder (ha_felicity_lit.js) — a card copied
+            # without it does not load.
+            source_dir = hass.config.path("custom_components", DOMAIN, "frontend")
+            js_files = sorted(
+                f for f in os.listdir(source_dir) if f.endswith(".js")
+            ) if os.path.isdir(source_dir) else []
+            for js_file in CARD_FILES:
+                if js_file not in js_files:
+                    _LOGGER.warning("Frontend source file missing at %s",
+                                    os.path.join(source_dir, js_file))
+            for js_file in js_files:
                 target_path = os.path.join(target_dir, js_file)
-                if os.path.exists(source_path):
-                    shutil.copy2(source_path, target_path)
-                    _LOGGER.info("Updated frontend resource: %s", target_path)
-                else:
-                    _LOGGER.warning("Frontend source file missing at %s", source_path)
+                shutil.copy2(os.path.join(source_dir, js_file), target_path)
+                _LOGGER.info("Updated frontend resource: %s", target_path)
 
         except Exception as err:
             _LOGGER.error("Failed to install frontend resource: %s", err)
@@ -148,27 +158,6 @@ async def async_register_card(hass: HomeAssistant, entry: ConfigEntry):
             continue
         _LOGGER.debug("Card registered: %s", card_url)
 
-
-async def async_update_options(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Handle options change — reload only if register set changed."""
-    # Get the coordinator to access previous register set if needed
-    coordinator = hass.data[DOMAIN].get(entry.entry_id)
-    if not coordinator:
-        return
-
-    # Previous register set (you can store it on coordinator if needed)
-    # But simpler: just reload if register_set changed (we can't know old, but reload is safe)
-    # Or better: always reload on register_set change, refresh otherwise
-    # Since we can't easily get "old" value here, safest is:
-    if entry.options.get(CONF_REGISTER_SET) != getattr(coordinator, "_last_register_set", None):
-        _LOGGER.debug("Register set changed — reloading integration")
-        coordinator._last_register_set = entry.options.get(CONF_REGISTER_SET)
-        await hass.config_entries.async_reload(entry.entry_id)
-    else:
-        _LOGGER.debug("Other options changed — refreshing data")
-        await coordinator.async_request_refresh()
-        # Update stored last set
-        coordinator._last_register_set = entry.options.get(CONF_REGISTER_SET)
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Felicity from a config entry."""
@@ -451,6 +440,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     return True
 
+# Service schemas.  Both services were registered without one, so a call with
+# a missing or mistyped field failed inside the handler (KeyError / ValueError)
+# instead of being refused with a message.  ALLOW_EXTRA: Home Assistant merges
+# the call's target (entity_id, device_id, area_id ...) into the data.
+WRITE_REGISTER_SCHEMA = vol.Schema(
+    {
+        vol.Required("entity_id"): vol.Any(str, [str]),
+        vol.Required("key"): vol.All(str, vol.Length(min=1)),
+        vol.Required("value"): vol.Coerce(float),
+    },
+    extra=vol.ALLOW_EXTRA,
+)
+SET_SLOT_OVERRIDES_SCHEMA = vol.Schema(
+    {
+        vol.Required("entity_id"): vol.Any(str, [str]),
+        vol.Required("overrides"): vol.Any(str, dict),
+    },
+    extra=vol.ALLOW_EXTRA,
+)
+
+
 async def async_setup_services(hass: HomeAssistant) -> None:
     async def handle_write_register(call: ServiceCall):
         entity_ids = call.data.get("entity_id")
@@ -462,11 +472,19 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         if isinstance(entity_ids, str):
             entity_ids = [entity_ids]
     
-        key = call.data["key"]
+        key = call.data.get("key")
+        if not isinstance(key, str) or not key:
+            _LOGGER.error("write_register: key required")
+            return
         # Whole numbers, like the register entities (HA_FelicityNumber writes
         # int(value) — maintainer decision): the value is in the register's
         # engineering units and the write path applies its scaling.
-        value = int(call.data["value"])
+        try:
+            value = int(call.data["value"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            _LOGGER.error("write_register: value must be a number, got %r",
+                          call.data.get("value"))
+            return
     
         for entity_id in entity_ids:
             entity_registry = er.async_get(hass)
@@ -490,7 +508,14 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             else:
                 _LOGGER.error("Failed to write %s = %s to %s", key, value, entity_id)
     
-    hass.services.async_register(DOMAIN, "write_register", handle_write_register)
+    # Administrators only: this writes a raw inverter register, with none of
+    # the limits the register's own entity has.  Automations and scripts are
+    # unaffected (a call without a user passes the check).  set_slot_overrides
+    # stays open to every user — it is what a click on the EMS card calls.
+    async_register_admin_service(
+        hass, DOMAIN, "write_register", handle_write_register,
+        schema=WRITE_REGISTER_SCHEMA,
+    )
 
     async def handle_set_slot_overrides(call: ServiceCall):
         """Handle set_slot_overrides service — persists manual slot overrides from the card."""
@@ -501,12 +526,19 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         if isinstance(entity_ids, str):
             entity_ids = [entity_ids]
 
-        import json
         overrides_raw = call.data.get("overrides", "{}")
         try:
             overrides = json.loads(overrides_raw) if isinstance(overrides_raw, str) else overrides_raw
         except (json.JSONDecodeError, TypeError):
             _LOGGER.error("set_slot_overrides: invalid overrides JSON")
+            return
+        # {"today": {...}, "tomorrow": {...}} — anything else (a list, a
+        # number, a bare string) is refused here; the coordinator checks the
+        # slot keys and actions themselves.
+        if not isinstance(overrides, dict):
+            _LOGGER.error(
+                "set_slot_overrides: overrides must be an object with 'today' "
+                "and/or 'tomorrow', got %s", type(overrides).__name__)
             return
 
         for entity_id in entity_ids:
@@ -522,7 +554,10 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
             await coordinator.async_request_refresh()
 
-    hass.services.async_register(DOMAIN, "set_slot_overrides", handle_set_slot_overrides)
+    hass.services.async_register(
+        DOMAIN, "set_slot_overrides", handle_set_slot_overrides,
+        schema=SET_SLOT_OVERRIDES_SCHEMA,
+    )
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""

@@ -139,3 +139,47 @@ def test_yaml_mode_writes_nothing():
             return []
 
     _register(YamlResources())  # no create method: must not raise
+
+
+# ---------------------------------------------------------------------------
+# The card files themselves: copied to www/community/<domain>/ at setup
+# ---------------------------------------------------------------------------
+
+def test_every_frontend_js_file_is_copied_next_to_the_cards(tmp_path):
+    """The cards import Lit from a file in their own folder (no CDN), so a card
+    copied without it does not load.  The copy used to list the two card files
+    by name; it now takes every .js file of frontend/."""
+    src = tmp_path / "custom_components" / "ha_felicity" / "frontend"
+    src.mkdir(parents=True)
+    for name in ("ha_felicity.js", "ha_felicity_ems.js", "ha_felicity_lit.js"):
+        (src / name).write_text(f"// {name}")
+    (src / "notes.txt").write_text("not a script")
+
+    async def run_inline(fn, *args):
+        return fn(*args)
+
+    hass = SimpleNamespace(
+        config=SimpleNamespace(path=lambda *parts: str(tmp_path.joinpath(*parts))),
+        async_add_executor_job=run_inline,
+    )
+    asyncio.run(INIT.async_install_frontend_resource(hass))
+
+    target = tmp_path / "www" / "community" / "ha_felicity"
+    assert sorted(p.name for p in target.iterdir()) == [
+        "ha_felicity.js", "ha_felicity_ems.js", "ha_felicity_lit.js"]
+    assert (target / "ha_felicity_lit.js").read_text() == "// ha_felicity_lit.js"
+
+
+def test_the_shipped_cards_import_nothing_from_the_network():
+    """Both cards loaded Lit from https://unpkg.com/lit?module — unpinned, and
+    unreachable on an installation without internet access."""
+    import re
+
+    frontend = _PKG / "frontend"
+    for card in INIT.CARD_FILES:
+        source = (frontend / card).read_text()
+        imports = re.findall(r'^\s*import\b[^;]*?from\s*["\']([^"\']+)["\']', source, re.MULTILINE)
+        assert imports, card
+        for target in imports:
+            assert target.startswith("./"), f"{card} imports {target}"
+            assert (frontend / target[2:]).is_file(), f"{card}: {target} is not shipped"

@@ -53,18 +53,36 @@ class _Coordinator:
         self.async_request_refresh = AsyncMock()
 
 
-def _service(coordinator, entry_id="entry1"):
-    """Register the services on a fake hass and return the write handler."""
+def _services(coordinator, entry_id="entry1"):
+    """Register the services on a fake hass.
+
+    Returns {name: (handler, schema, admin_only)}.  write_register goes through
+    Home Assistant's admin-service helper, set_slot_overrides through the plain
+    registration; both are captured here.
+    """
     hass = MagicMock()
     hass.data = {const.DOMAIN: {entry_id: coordinator}}
-    handlers = {}
-    hass.services.async_register = lambda domain, name, fn, *a, **kw: handlers.setdefault(name, fn)
+    registered = {}
+
+    def _plain(domain, name, fn, schema=None, **kw):
+        registered[name] = (fn, schema, False)
+
+    def _admin(_hass, domain, name, fn, schema=None, **kw):
+        registered[name] = (fn, schema, True)
+
+    hass.services.async_register = _plain
+    _INIT.async_register_admin_service = _admin
     registry = MagicMock()
     registry.async_get = lambda eid: (MagicMock(config_entry_id=entry_id)
                                       if eid.startswith("sensor.felicity") else None)
     _INIT.er = MagicMock(async_get=lambda _hass: registry)
     asyncio.run(_INIT.async_setup_services(hass))
-    return handlers["write_register"]
+    return registered
+
+
+def _service(coordinator, entry_id="entry1"):
+    """The write_register handler."""
+    return _services(coordinator, entry_id)["write_register"][0]
 
 
 def _call(handler, **data):
@@ -116,3 +134,81 @@ def test_the_service_does_not_need_a_coordinator_write_method(model):
     assert not hasattr(coord, "async_write_register")
     _call(_service(coord), key="econ_rule_1_soc", value=80)
     coord.client.write_registers.assert_awaited()
+
+
+# ---------------------------------------------------------------------------
+# Input checks (Dec 2026 audit): neither service had a schema, and
+# write_register was open to every Home Assistant user.
+# ---------------------------------------------------------------------------
+
+def test_write_register_is_an_admin_service_and_set_slot_overrides_is_not():
+    """A raw register write has none of the limits its entity has, so only an
+    administrator may call it; the EMS card's click must keep working for
+    everybody."""
+    services = _services(_Coordinator(const.INVERTER_MODEL_TREX_TEN))
+    assert services["write_register"][2] is True
+    assert services["set_slot_overrides"][2] is False
+
+
+@pytest.mark.parametrize("data", [
+    {"entity_id": "sensor.felicity_soc", "value": 56},                 # no key
+    {"entity_id": "sensor.felicity_soc", "key": "econ_rule_1_soc"},    # no value
+    {"entity_id": "sensor.felicity_soc", "key": "econ_rule_1_soc", "value": "abc"},
+    {"entity_id": "sensor.felicity_soc", "key": "", "value": 1},
+    {"key": "econ_rule_1_soc", "value": 1},                            # no entity
+])
+def test_the_write_register_schema_refuses_an_incomplete_call(data):
+    import voluptuous as vol
+    schema = _services(_Coordinator(const.INVERTER_MODEL_TREX_TEN))["write_register"][1]
+    with pytest.raises(vol.Invalid):
+        schema(data)
+
+
+def test_the_schemas_accept_what_home_assistant_sends():
+    """The target is merged into the data (entity_id as a list, and other
+    target keys next to it)."""
+    services = _services(_Coordinator(const.INVERTER_MODEL_TREX_TEN))
+    services["write_register"][1](
+        {"entity_id": ["sensor.felicity_soc"], "device_id": [], "key": "econ_rule_1_soc",
+         "value": 80})
+    services["set_slot_overrides"][1](
+        {"entity_id": ["sensor.felicity_soc"], "overrides": '{"today": {"20": "charge"}}'})
+    services["set_slot_overrides"][1](
+        {"entity_id": "sensor.felicity_soc", "overrides": {"today": {"20": "charge"}}})
+
+
+@pytest.mark.parametrize("data", [{"key": "econ_rule_1_soc"},
+                                  {"key": "econ_rule_1_soc", "value": "abc"},
+                                  {"value": 5}])
+def test_a_bad_call_that_reaches_the_handler_writes_nothing(data):
+    """Belt and braces: the handler itself never raises on a bad field."""
+    coord = _Coordinator(const.INVERTER_MODEL_TREX_TEN)
+    _call(_service(coord), **data)
+    coord.client.write_registers.assert_not_awaited()
+
+
+class _OverrideCoordinator(_Coordinator):
+    def __init__(self):
+        super().__init__(const.INVERTER_MODEL_TREX_TEN)
+        self.received = []
+
+    def set_slot_overrides(self, overrides):
+        self.received.append(overrides)
+
+
+@pytest.mark.parametrize("payload", ['[1, 2]', '"charge"', '5', 'null', [1, 2], 'not json'])
+def test_overrides_that_are_not_an_object_never_reach_the_coordinator(payload):
+    coord = _OverrideCoordinator()
+    handler = _services(coord)["set_slot_overrides"][0]
+    asyncio.run(handler(MagicMock(data={"entity_id": "sensor.felicity_soc",
+                                        "overrides": payload})))
+    assert coord.received == []
+    coord.async_request_refresh.assert_not_awaited()
+
+
+def test_a_well_formed_override_reaches_the_coordinator():
+    coord = _OverrideCoordinator()
+    handler = _services(coord)["set_slot_overrides"][0]
+    asyncio.run(handler(MagicMock(data={"entity_id": "sensor.felicity_soc",
+                                        "overrides": '{"today": {"20": "charge"}}'})))
+    assert coord.received == [{"today": {"20": "charge"}}]

@@ -1,18 +1,14 @@
-import { LitElement, html, css } from "https://unpkg.com/lit?module";
+import { LitElement, html, css } from "./ha_felicity_lit.js";
+
+// Shown where a sensor exists but has no number right now (unavailable / unknown).
+const NO_READING = "—";
 
 class FelicityInverterCard extends LitElement {
   static get properties() {
     return {
       hass: { type: Object },
       config: { type: Object },
-      _selectedRuleIndex: { type: Number },
-      _selectedEntity: { type: String },
-      _selectedKeyEntity: { type: String },
-      _writeValue: { type: String },
       _allEntities: { type: Array },
-      _keyOptions: { type: Array },
-      _selectedStatus: { type: String },
-      _selectedSection: { type: String },
       _showOptionBattery: { type: Boolean },
       _showOptionPrice: { type: Boolean },
       _showOptionBar: { type: Boolean },
@@ -23,13 +19,7 @@ class FelicityInverterCard extends LitElement {
 
   constructor() {
     super();
-    this._selectedRuleIndex = 0;
-    this._selectedEntity = "";
-    this._selectedKeyEntity = "";
-    this._writeValue = "";
     this._allEntities = [];
-    this._keyOptions = [];
-    this._selectedSection = "energy_flow"; // Default to energy flow
     this._energyCache ??= {};
     this.showEnergyBar = true; // Set to false to hide the bar
     this._showOptionBattery = true;
@@ -54,7 +44,8 @@ class FelicityInverterCard extends LitElement {
 
   _convertEnergyToPower(key, entity) {
     const now = Date.now();
-    const value = Number(entity.state);
+    const value = this._numericState(entity);
+    if (value == null) return null;   // no reading: keep the last good one cached
     const prev = this._energyCache[key];
     this._energyCache[key] = { value, ts: now };
     if (!prev) return 0;
@@ -66,7 +57,6 @@ class FelicityInverterCard extends LitElement {
 
   setConfig(config) {
     this.config = {
-      advanced: false,
       currency: '\u{20AC}',
       ...config,
     };
@@ -76,7 +66,6 @@ class FelicityInverterCard extends LitElement {
     this.generatorAsPv     = config.generator_as_pv     ?? true;
     this._maxPowerVal    = config.max_power ?? 15;
     this._maxCurrentVal    = config.max_current ?? 25;
-    this._selectedSection = "energy_flow";
     this.requestUpdate();
   }
 
@@ -514,41 +503,14 @@ class FelicityInverterCard extends LitElement {
   render() {
     if (!this.hass || !this.config) return html``;
 
-    const selectedRule = this.config.econ_rules?.[this._selectedRuleIndex];
-    const ruleStateObj = selectedRule ? this.hass.states[selectedRule.entity_id] : null;
-    const ruleAttrs = ruleStateObj?.attributes || {};
-
     return html`
       <ha-card>
         ${this.config.name ? html`
           <div class="header">${this.config.name}</div>
         ` : ""}
-        <!-- Section Selector -->
-        ${this.config.advanced ? html`
-          <div class="section-selector">
-            <select @change=${e => this._selectedSection = e.target.value}>
-              <option value="energy_flow" ?selected=${this._selectedSection === "energy_flow"}>
-                Energy Flow
-              </option>
-              ${this.config.entities?.length > 0 ? html`
-                <option value="sensors" ?selected=${this._selectedSection === "sensors"}>
-                  Main Sensors
-                </option>
-              ` : ""}
-              ${this.config.econ_rules?.length > 0 ? html`
-                <option value="econ_rules" ?selected=${this._selectedSection === "econ_rules"}>
-                  Economic Rules
-                </option>
-              ` : ""}
-              <option value="write_register" ?selected=${this._selectedSection === "write_register"}>
-                Write Register
-              </option>
-            </select>
-          </div>
-        ` : ""}
-
-        <!-- SECTION 1: Energy Flow -->
-        ${this._selectedSection === "energy_flow" ? html`
+        <!-- Energy flow: the card's only section.  A selector used to offer
+             "Main Sensors", "Economic Rules" and "Write Register" in advanced
+             mode; none was ever rendered, so choosing one blanked the card. -->
           <div class="section energy-flow">
             <div class="flow-diagram">
               <style>
@@ -849,7 +811,7 @@ class FelicityInverterCard extends LitElement {
                     return power > 0 ? 'mdi:solar-power-variant' : 'mdi:solar-panel';
                   })()}"
                 ></ha-icon>
-                <div class="power-value">${this._formatPower(this._getEffectivePvPower())}</div>
+                <div class="power-value">${this._getEffectivePvPowerText()}</div>
                 <div class="label"></div>
               </div>
 
@@ -878,7 +840,7 @@ class FelicityInverterCard extends LitElement {
                     return power > 50 ? 'mdi:generator-stationary' : 'mdi:power-plug-off-outline';
                   })()}"
                 ></ha-icon>
-                <div class="power-value">${this._formatPower(this._getEffectiveGeneratorPower())}</div>
+                <div class="power-value">${this._getEffectiveGeneratorPowerText()}</div>
               </div>
 
               <div class="flow-item inverter">
@@ -932,7 +894,6 @@ class FelicityInverterCard extends LitElement {
               ` : ""}
             </div>
           </div>
-        ` : ""}
       </ha-card>
     `;
   }
@@ -953,9 +914,34 @@ class FelicityInverterCard extends LitElement {
     //
     // The shortest match is the one with the least extra wording in front of
     // the suffix, i.e. the entity actually named for this quantity.
+    //
+    // Equal length: the sensor wins.  A setting of the integration can carry
+    // the name of a measurement -- `number.<title>_battery_capacity` (kWh)
+    // beside the `sensor.` of that name (SOC %) -- and which of the two came
+    // first in HA's registry used to decide what the SOC tile showed.
     const matches = this._deviceEntities.filter(eid => eid.endsWith(`_${key}`));
     if (!matches.length) return null;
-    return matches.reduce((best, eid) => (eid.length < best.length ? eid : best));
+    const isSensor = eid => eid.startsWith("sensor.");
+    return matches.reduce((best, eid) => {
+      if (eid.length !== best.length) return eid.length < best.length ? eid : best;
+      if (isSensor(eid) !== isSensor(best)) return isSensor(eid) ? eid : best;
+      return eid < best ? eid : best;
+    });
+  }
+
+  // The entity's state as a finite number; null for "unavailable", "unknown", "".
+  _numericState(entity) {
+    const state = entity?.state;
+    if (state == null || String(state).trim() === "") return null;
+    const value = Number(state);
+    return Number.isFinite(value) ? value : null;
+  }
+
+  // True when the key has an entity that holds no number right now.
+  _isUnavailable(key) {
+    const override = this._getOverride(key);
+    const entity = this.hass.states[override?.entity ?? this._getEntityId(key)];
+    return !!entity && this._numericState(entity) == null;
   }
 
   _getValue(key) {
@@ -973,7 +959,9 @@ class FelicityInverterCard extends LitElement {
       return this._convertEnergyToPower(key, entity);
     }
 
-    return Number(entity.state);
+    // null, not NaN, for an unavailable sensor: NaN went through every sum
+    // and comparison below and came out as "NaN W".
+    return this._numericState(entity);
   }
 
   _truncateFromSecondSpace(text) {
@@ -1012,6 +1000,7 @@ class FelicityInverterCard extends LitElement {
   }
 
   _getPower(key) {
+    if (this._isUnavailable(key)) return NO_READING;
     const val = this._getValue(key);
     return this._formatPower(val);
   }
@@ -1054,6 +1043,16 @@ class FelicityInverterCard extends LitElement {
     return pvPower != null ? Math.abs(pvPower) : 0;
   }
 
+  // Text for the PV tile: a dash when the PV sensor has no reading and the
+  // generator port does not supply one either.
+  _getEffectivePvPowerText() {
+    const power = this._getEffectivePvPower();
+    if (power === 0 && (this._isUnavailable('total_pv_power') || this._isUnavailable('pv_total_power'))) {
+      return NO_READING;
+    }
+    return this._formatPower(power);
+  }
+
   /**
    * Effective generator power — returns 0 when generator port is providing
    * solar (micro-inverter mode) so the power isn't double-counted.
@@ -1074,6 +1073,11 @@ class FelicityInverterCard extends LitElement {
     }
 
     return Math.abs(genPower);
+  }
+
+  _getEffectiveGeneratorPowerText() {
+    if (this._isUnavailable('total_generator_active_power')) return NO_READING;
+    return this._formatPower(this._getEffectiveGeneratorPower());
   }
 
   _getBatteryIcon() {
@@ -1098,62 +1102,10 @@ class FelicityInverterCard extends LitElement {
   }
 
   _getBatteryState() {
+    if (this._isUnavailable("battery_power")) return NO_READING;
     const power = this._getValue("battery_power");
     if (power == null) return "Idle";
     return power > 0 ? "Charging" : power < 0 ? "Discharging" : "Idle";
-  }
-
-  async _sendWrite() {
-    if (!this._selectedEntity || !this._selectedKey || !this._writeValue) {
-      this._selectedStatus = "Missing field";
-      this.requestUpdate();
-      return;
-    }
-
-    this._selectedStatus = "Sending...";
-    this.requestUpdate();
-
-    const prefixParts = this._selectedEntity.split(".");
-    if (prefixParts.length < 3) return;
-    const prefix = prefixParts[1];
-
-    const isSelect = this._selectedKey.includes("enable") || this._selectedKey.includes("mode");
-    const domain = isSelect ? "select" : "number";
-
-    const fullKey = this._selectedKey.replace(/_/g, ".");
-    const targetEntity = `${domain}.${prefix}_${fullKey}`;
-
-    let service, data = {};
-
-    if (domain === "number") {
-      service = "number.set_value";
-      data.value = parseFloat(this._writeValue) || 0;
-    } else if (domain === "select") {
-      service = "select.select_option";
-      data.option = this._writeValue;
-    } else {
-      return;
-    }
-
-    try {
-      await this.hass.callService(domain, service.split(".")[1], {
-        entity_id: targetEntity,
-        ...data,
-      });
-
-      this._selectedStatus = "Sent successfully!";
-    } catch (err) {
-      this._selectedStatus = "Send failed";
-      console.error(err);
-    }
-
-    this._writeValue = "";
-    this.requestUpdate();
-
-    setTimeout(() => {
-      this._selectedStatus = "";
-      this.requestUpdate();
-    }, 3000);
   }
 
   static get styles() {
@@ -1166,24 +1118,6 @@ class FelicityInverterCard extends LitElement {
         font-weight: bold;
         margin-bottom: 3px;
         text-align: center;
-      }
-      .section-selector {
-        margin-bottom: 3px;
-      }
-      .section-selector select {
-        width: 100%;
-        padding: 12px;
-        font-size: 1em;
-        font-weight: 500;
-        border-radius: 8px;
-        border: 2px solid var(--divider-color);
-        background: var(--secondary-background-color);
-        cursor: pointer;
-        transition: all 0.2s;
-      }
-      .section-selector select:hover {
-        border-color: var(--primary-color);
-        background: var(--card-background-color);
       }
       .section.energy-flow {
         margin-top: 1px;
@@ -1223,11 +1157,6 @@ class FelicityInverterCard extends LitElement {
         grid-template-columns: 1fr 1fr;
         gap: 4px 12px;
         font-size: 0.9em;
-      }
-      .write-section {
-        display: flex;
-        flex-direction: column;
-        gap: 8px;
       }
       select, input {
         padding: 8px;

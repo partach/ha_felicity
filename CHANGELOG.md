@@ -2,6 +2,103 @@
 
 ### [Unreleased]
 
+- **"Discharge to make room for negative prices" could make the EMS buy at
+  today's dearest prices.** With the option on and no charge planned for
+  today, a later step bought today's whole shortfall without its price
+  limit. The option now changes nothing on a day without negative prices.
+- **A reserve target above Max SOC** made the EMS plan a charge in every slot
+  that the battery could not take (and switch a flexible load on with it).
+  Charging is now planned only up to Max SOC; the reserve shown and the
+  floor for selling are unchanged.
+- **MILP: both cheap windows of a day are used.** On a small battery with a
+  cheap night and a cheaper midday, the MILP plan kept only the midday and
+  left the dear morning on the grid.
+- **MILP: no charging in "to grid" mode** with "charge to full on negative
+  prices" on; no "charge" slots for a battery that is already full; a
+  battery the sun left above Max SOC is no longer planned as if that energy
+  were lost.
+- **MILP stays available.** A passing system error (out of memory, a full
+  temp directory) switched MILP off until Home Assistant restarted; it is
+  now one skipped run. A rare wrong "infeasible" answer from the CBC solver
+  is retried.
+- **Planning is faster on flat tariffs.** One step of the planner took over a
+  second per plan with many charge slots; it now takes a few hundredths.
+- **The SOC line no longer jumps to Min SOC** when the battery is below it and
+  nothing is charging.
+- **A charge or sale no longer runs on when the price disappears.** When the
+  price entity became unavailable, nothing ended an action that was running
+  — a 30-minute charge could run for hours. After 5 minutes without a price
+  the inverter now goes idle, and the plan resumes when the price is back. A
+  short outage (the price integration reloading) changes nothing.
+- **A planner error is no longer silent.** Some errors in the plan were
+  swallowed without a log line and left the inverter in its last state; a
+  manual override with a malformed slot key did this for as long as it was
+  stored. An error is now logged, the card says "Planner error", the
+  inverter goes idle and the plan is retried every poll. Slot overrides are
+  checked when they are set and when they are loaded.
+- **One missed reading no longer changes what the inverter does.** A poll that
+  missed the grid-current registers read as 0 A, and the current protection
+  put a throttled battery back to full power; a poll that missed the state of
+  charge switched a running charge off and on. A missed current reading now
+  changes nothing, and the last state of charge is used for up to a minute.
+- **A failed write of the power limit is retried** on the next poll instead of
+  being counted as done.
+- **T-REX-5/6/10: Operating Mode "Backup mode" was written as Economic.** The
+  entity now writes the mode that is chosen. While the EMS is on it still
+  returns the inverter to Economic mode, as before.
+- **T-REX-25/50 and IVGM: the Rule 1 window warning now works**, and "Rule 1
+  weekday: auto" no longer logs an error every poll. On these models the
+  weekday setting is shared by all six rules and is set in the Felicity app;
+  the integration reads it and does not write it. If your rule 1 time window
+  is restrictive you will now see the warning banner on the EMS card —
+  set "Rule 1 time window" to auto, or widen it in the app.
+- **Flexible loads no longer follow an old plan** after switching to manual
+  price mode, or on the day after a plan could not be made. Loads are
+  scheduled in auto price mode only; EV Boost works in both.
+- **A manual override that is not executed says so**: "Manual override:
+  discharge held — battery at the reserve (50 %)" instead of "discharge this
+  slot" over an idle inverter.
+- **A short network drop no longer slows polling for good.** Read groups that
+  happened to be read while the link dropped were split permanently (more,
+  smaller requests).
+- **The cards no longer load code from the internet.** Both cards imported
+  Lit from unpkg.com: the newest version, whatever it was that day, and no
+  cards at all on an installation without internet access. Lit 3.3.3 now
+  ships with the integration (`ha_felicity_lit.js`, next to the cards).
+- **`ha_felicity.write_register` is for administrators only**, and both
+  services check their input. Automations and scripts are not affected. A
+  call with a missing or mistyped field is refused with a message instead of
+  failing inside the integration.
+- **The same inverter cannot be added twice.** A second entry for the same
+  address and slave id (or serial port and slave id) was a second control
+  loop writing the same Rule 1. Several inverters behind one gateway, each
+  with its own slave id, still work.
+- **Setup over TCP no longer needs pyserial**, and pyserial is now a declared
+  requirement for serial connections (it was only present because another
+  package happened to install it).
+- **A time or date setting the inverter holds no valid value for** (24:00, an
+  empty register) made its entity fail on every poll, and the entities after
+  it stopped updating. It now shows as unknown, and choosing a value in Home
+  Assistant writes it — which is how the register is repaired.
+- **One wrong battery-voltage reading no longer rewrites the EMS voltages.**
+  A single poll reading 3276.7 V switched *Voltage Level* and *Discharge Min
+  Voltage* to the high-voltage range and back, leaving both at 60 V. The
+  range now follows the battery's voltage class only after three polls in a
+  row agree.
+- **EMS card: marking two override ranges quickly lost the first**, and
+  changing Grid Mode in Advanced settings kept the card on its own preview
+  instead of the real schedule until the page was reloaded.
+- **Energy-flow card:** the battery tile could show the *Battery Capacity*
+  setting (kWh) instead of the state of charge, depending on the order Home
+  Assistant listed the entities in; an unavailable sensor showed "NaN W" (now
+  "—"); and the section selector shown with `advanced: true` offered three
+  sections that blanked the card — it is removed.
+- **Four EMS sensors were labelled as money** (slot counts and kWh figures),
+  so Home Assistant showed "KWH 12.30". Only the price sensors keep the
+  monetary class.
+- **The schedule sensor stores far less history.** Its per-slot lists (8-13 KB,
+  rewritten whenever the state of charge moved) are no longer recorded; the
+  card reads them live. The summary attributes are still recorded.
 - **The car no longer charges ahead of the home battery.** On a day the
   battery was planned at Min SOC, a flexible load on *smart* or *cheap only*
   also ran in every slot as cheap as the battery's dearest charge slot: a

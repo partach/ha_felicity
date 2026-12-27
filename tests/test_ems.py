@@ -7373,3 +7373,570 @@ class TestFlexLoadSurplusFitsTheLoad:
         out = ems._schedule_flexible_loads([boiler], [(12, 0.3), (13, 0.3)], {}, None,
                                            pv_surplus_kw={12: 1.9, 13: 2.1})
         assert set(out[0]) == {13}
+
+
+# ---------------------------------------------------------------------------
+# December 2026 code audit — one class per confirmed finding.  Each fails on
+# the code before its fix.
+# ---------------------------------------------------------------------------
+
+def _milp_or_skip():
+    if not _HAS_PULP:
+        pytest.skip("pulp not installed")
+
+
+class TestMakeRoomFlagKeepsTheReshopCeiling:
+    """`discharge_to_make_room_for_negative_price` used to remove the price
+    ceiling of the re-shop after validation.  With nothing selected today
+    (today 0.45, tomorrow 0.10 — the selector defers) the flag skipped the
+    early return, and the re-shop then ran with no ceiling: four slots at 0.45
+    today.  A setting about selling before negative prices bought the dearest
+    day."""
+
+    @staticmethod
+    def _run(flag):
+        config = default_config(
+            grid_mode="from_grid", battery_capacity_kwh=20.0,
+            battery_discharge_min_pct=20.0, safe_power_kw=5.0,
+            consumption_est_kwh=24.0,
+            discharge_to_make_room_for_negative_price=flag,
+        )
+        state = default_state(
+            battery_soc_pct=30.0, slot_prices_today=[0.45] * 24,
+            slot_prices_tomorrow=[0.10] * 24, current_hour=14,
+            pv_hourly_kwh={h: 0.0 for h in range(24)}, pv_forecast_today=0.0,
+            pv_forecast_remaining=0.0, pv_actual_today_kwh=0.0,
+            pv_forecast_tomorrow=0.0,
+        )
+        return calculate_schedule(config, state)
+
+    def test_nothing_selected_today_means_nothing_bought_today(self):
+        on = self._run(True)
+        assert on.scheduled_slots == {}, on.scheduled_slots
+
+    def test_the_flag_changes_nothing_without_negative_prices(self):
+        off, on = self._run(False), self._run(True)
+        assert on.scheduled_slots == off.scheduled_slots
+        assert on.tomorrow_scheduled_slots == off.tomorrow_scheduled_slots
+        assert on.schedule_reason == off.schedule_reason
+        assert on.status == off.status
+
+
+class TestMILPKeepsBothChargeWindows:
+    """A day with a cheap night AND a cheaper midday, a dear morning between
+    them, on a battery the house empties in between: the solver charges in
+    both windows.  The slot extraction capped the whole day at ONE battery of
+    room, cheapest first — so it kept the midday window and dropped the night,
+    and a battery at its floor has the same room at every re-plan, so the
+    night never charged (replayed hour by hour: 7.88 for the day, now 5.52)."""
+
+    @staticmethod
+    def _inputs():
+        prices = []
+        for h in range(24):
+            if 2 <= h < 5:
+                prices.append(0.05)
+            elif 6 <= h < 11:
+                prices.append(0.40)
+            elif 11 <= h < 15:
+                prices.append(0.04)
+            elif 17 <= h < 22:
+                prices.append(0.45)
+            else:
+                prices.append(0.25)
+        config = EMSConfig(
+            grid_mode="from_grid", scheduler_engine="milp",
+            battery_capacity_kwh=10, battery_discharge_min_pct=20,
+            safe_power_kw=5, inverter_max_power_kw=10,
+            consumption_est_kwh=30, efficiency=0.9)
+        state = EMSState(battery_soc_pct=20, slot_prices_today=prices,
+                         current_hour=0, current_minute=0)
+        return config, state
+
+    def test_the_night_window_and_the_midday_window_both_charge(self):
+        _milp_or_skip()
+        config, state = self._inputs()
+        result = calculate_schedule(config, state)
+        assert result.scheduler_active == "milp"
+        charged = sorted(i for i, a in result.scheduled_slots.items() if a == "charge")
+        assert any(2 <= i < 5 for i in charged), charged      # the 0.05 night
+        assert any(11 <= i < 15 for i in charged), charged    # the 0.04 midday
+        assert all(state.slot_prices_today[i] <= 0.05 for i in charged), charged
+
+    def test_each_window_gets_the_room_the_battery_has_then(self, monkeypatch):
+        """Straight from the extraction, before the shared post-processing:
+        two slots fill the battery from its floor, in each window."""
+        _milp_or_skip()
+        config, state = self._inputs()
+        seen = {}
+        real = milp.solve_schedule
+
+        def spy(*args, **kwargs):
+            out = real(*args, **kwargs)
+            seen["today"] = dict(out[0])      # the post-processing edits it
+            return out
+
+        monkeypatch.setattr(milp, "solve_schedule", spy)
+        calculate_schedule(config, state)
+        charged = sorted(i for i, a in seen["today"].items() if a == "charge")
+        assert charged == [2, 3, 12, 13], charged
+
+
+class TestReserveAboveMaxSocBuysNothing:
+    """`reserve_target_pct` 90 with Max SOC 80: charging stops at 80 %, so a
+    reserve of 90 % cannot be reached by buying — and the deficit was computed
+    against it anyway.  A battery already AT Max SOC booked a charge slot in
+    every plan, for ever (and a flexible load with it).  The deficit is now
+    measured against what charging can reach; the reported reserve — which
+    also is the floor for selling — stays what the user set."""
+
+    @staticmethod
+    def _config(**overrides):
+        base = dict(
+            grid_mode="from_grid", battery_capacity_kwh=20.0,
+            battery_charge_max_pct=80.0, battery_discharge_min_pct=20.0,
+            safe_power_kw=5.0, consumption_est_kwh=6.0, reserve_target_pct=90.0,
+        )
+        base.update(overrides)
+        return default_config(**base)
+
+    @staticmethod
+    def _state(prices, hour):
+        return default_state(
+            battery_soc_pct=80.0, slot_prices_today=prices, current_hour=hour,
+            pv_hourly_kwh={h: 0.0 for h in range(24)}, pv_forecast_today=0.0,
+            pv_forecast_remaining=0.0, pv_actual_today_kwh=0.0,
+        )
+
+    def test_from_grid_books_nothing_at_max_soc(self):
+        result = calculate_schedule(self._config(), self._state([0.30] * 24, 12))
+        assert result.scheduled_slots == {}, result.scheduled_slots
+        assert max(result.soc_trajectory) <= 80.0
+
+    def test_the_reported_reserve_is_still_what_the_user_set(self):
+        result = calculate_schedule(self._config(), self._state([0.30] * 24, 12))
+        assert result.reserve_target_pct == 90.0
+
+    def test_both_mode_books_nothing_at_max_soc(self):
+        prices = [0.30] * 12 + [0.05] * 2 + [0.30] * 10
+        result = calculate_schedule(
+            self._config(grid_mode="both", arbitrage_price_delta=0.5),
+            self._state(prices, 10))
+        assert "charge" not in result.scheduled_slots.values(), result.scheduled_slots
+
+    def test_tomorrows_side_of_the_selector_is_capped_too(self):
+        def tomorrow_kwh(charge_max_pct):
+            _, _, kwh = select_unified_charge_slots(
+                [(i, 0.30) for i in range(20, 24)], 0.0, 4.5, 20.0, 20.0, 2.4,
+                0.9, 5.0, current_kwh=16.0, net_pv=0.0,
+                charge_max_pct=charge_max_pct,
+                slot_prices_tomorrow=[0.10] * 24, pv_forecast_tomorrow=0.0,
+                pv_hourly_kwh={}, current_hour=20, reserve_target_pct=90,
+                optimization_priority="cost", safe_power_kw=5.0,
+                inverter_max_power_kw=10.0, pv_confidence=1.0,
+                minutes_per_slot=60.0, pv_hourly_kwh_tomorrow={},
+                consumption_hourly_kwh=None)
+            return kwh
+
+        assert tomorrow_kwh(80) < tomorrow_kwh(100)     # 1 slot, not 2
+
+    def test_milp_books_nothing_either(self):
+        _milp_or_skip()
+        result = calculate_schedule(self._config(scheduler_engine="milp"),
+                                    self._state([0.30] * 24, 12))
+        assert result.scheduled_slots == {}, result.scheduled_slots
+
+
+def _load_old_spill_search():
+    path = os.path.join(os.path.dirname(__file__), "old_reduce_charge_spill.py")
+    spec = importlib.util.spec_from_file_location("old_reduce_charge_spill", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.reduce_charge_spill
+
+
+class TestSpillReductionRewrite:
+    """`_reduce_charge_spill` re-simulated the whole day for every candidate
+    move: 32,257 day simulations (3.1 million slot steps, 1.1 s) on a flat
+    tariff with 33 charge slots, in the executor on every re-plan.  The
+    rewrite does the same search on prefix states (92,000 slot steps).  It is
+    held to the old function, kept in tests/old_reduce_charge_spill.py, input
+    for input — plus the one rule added with it (the house's grid at an empty
+    battery counts), which the reference applies with `count_house_grid`."""
+
+    @staticmethod
+    def _random_case(seed):
+        import random
+        rng = random.Random(seed)
+        n = rng.choice([24, 48, 96])
+        minutes = 1440 / n
+        tariff = rng.choice(["flat", "two", "steps", "random"])
+        if tariff == "flat":
+            prices = [rng.choice([0.1, 0.2, 0.25])] * n
+        elif tariff == "two":
+            low, high = rng.choice([(0.1, 0.3), (0.05, 0.15), (0.2, 0.6)])
+            cut = rng.randrange(n // 4, n)
+            prices = [low if i < cut else high for i in range(n)]
+        elif tariff == "steps":
+            levels = [rng.choice([0.05, 0.1, 0.15, 0.3]) for _ in range(6)]
+            prices = [levels[i * 6 // n] for i in range(n)]
+        else:
+            prices = [round(rng.uniform(-0.05, 0.4), 3) for _ in range(n)]
+        config = EMSConfig(
+            grid_mode=rng.choice(["from_grid", "both"]),
+            battery_capacity_kwh=rng.choice([5, 10, 20, 60]),
+            efficiency=rng.choice([0.85, 0.9, 1.0]),
+            safe_power_kw=rng.choice([1, 2, 5]),
+            inverter_max_power_kw=rng.choice([0, 5, 10]),
+            consumption_est_kwh=rng.choice([6, 12, 30, 60]),
+        )
+        profile = None
+        if rng.random() < 0.3:
+            profile = {h: rng.uniform(0.1, 3.0) for h in range(24)}
+        state = EMSState(
+            battery_soc_pct=50, slot_prices_today=prices,
+            pv_hourly_kwh=make_pv_hourly(rng.choice([0.0, 5.0, 20.0, 60.0])),
+            consumption_hourly_kwh=profile,
+        )
+        current_slot = rng.randrange(0, n // 2)
+        remaining = [(i, prices[i]) for i in range(current_slot, n)]
+        scheduled = {}
+        for i, _ in remaining:
+            roll = rng.random()
+            if roll < 0.25:
+                scheduled[i] = "charge"
+            elif roll < 0.30 and config.grid_mode == "both":
+                scheduled[i] = "discharge"
+        current_kwh = rng.uniform(0, config.battery_capacity_kwh)
+        return (config, state, scheduled, remaining, current_kwh, current_slot,
+                minutes, rng.choice([0.3, 1.0]), n)
+
+    def test_same_result_as_the_old_search_on_random_days(self):
+        old = _load_old_spill_search()
+        moved = 0
+        for seed in range(150):
+            case = self._random_case(seed)
+            before = dict(case[2])
+            want = old(case[0], case[1], dict(before), *case[3:], count_house_grid=True)
+            got = ems._reduce_charge_spill(case[0], case[1], dict(before), *case[3:])
+            assert got == want, (seed, sorted(got.items()), sorted(want.items()))
+            moved += got != before
+        assert moved >= 10, f"only {moved} of 150 days moved a slot — the test is too easy"
+
+    def test_same_result_as_the_old_search_on_the_spill_cases(self, monkeypatch):
+        """The documented spill cases (TestSpillReduction), through both
+        engines: the rewrite, the old search, and the old search with the
+        added rule all agree."""
+        old = _load_old_spill_search()
+        new = ems._reduce_charge_spill
+        seen = []
+
+        def checked(config, state, scheduled, *rest):
+            want = old(config, state, dict(scheduled), *rest)
+            with_rule = old(config, state, dict(scheduled), *rest, count_house_grid=True)
+            got = new(config, state, scheduled, *rest)
+            assert got == want == with_rule
+            seen.append(got)
+            return got
+
+        monkeypatch.setattr(ems, "_reduce_charge_spill", checked)
+        suite = TestSpillReduction()
+        for engine in ("greedy", "milp"):
+            if engine == "milp" and not _HAS_PULP:
+                continue
+            config, state, _ = suite._scenario(engine)
+            calculate_schedule(config, state)
+        assert seen
+
+    def test_a_night_charge_is_not_moved_into_a_cheaper_midday(self):
+        """The added rule.  No sun at all; charges at the 0.05 night and the
+        0.04 midday, a 0.40 morning between them.  Counting only what the
+        charges cost, the old search moved both night slots to the midday
+        ("0.01 cheaper") and left the morning on the grid."""
+        config, state = TestMILPKeepsBothChargeWindows._inputs()
+        prices = state.slot_prices_today
+        args = (config, state, {2: "charge", 3: "charge", 12: "charge", 13: "charge"},
+                list(enumerate(prices)), 2.0, 0, 60.0, 1.0, 24)
+        old = _load_old_spill_search()
+        was = old(args[0], args[1], dict(args[2]), *args[3:])
+        assert not any(i < 5 for i in was), sorted(was)        # the old behaviour
+        now = ems._reduce_charge_spill(args[0], args[1], dict(args[2]), *args[3:])
+        assert 2 in now, sorted(now)
+
+
+class TestMILPSellOnlyNeverCharges:
+    """`charge_to_full_on_negative_price` marked every negative-price slot
+    "charge" after the solve — also in `to_grid`, where nothing may be bought
+    (the solver's own charge variables are fixed at 0 there).  The coordinator
+    would have executed them."""
+
+    def test_no_charge_slot_in_to_grid(self):
+        _milp_or_skip()
+        prices = [0.30] * 10 + [-0.05] * 4 + [0.30] * 10
+        config = EMSConfig(grid_mode="to_grid", scheduler_engine="milp",
+                           charge_to_full_on_negative_price=True,
+                           battery_capacity_kwh=10, safe_power_kw=5)
+        state = EMSState(battery_soc_pct=90, slot_prices_today=prices,
+                         slot_prices_tomorrow=prices, current_hour=6)
+        result = calculate_schedule(config, state)
+        assert result.scheduler_active == "milp"
+        assert "charge" not in result.scheduled_slots.values()
+        assert "charge" not in result.tomorrow_scheduled_slots.values()
+
+    def test_from_grid_still_takes_every_negative_slot(self):
+        _milp_or_skip()
+        prices = [0.30] * 10 + [-0.05] * 4 + [0.30] * 10
+        config = EMSConfig(grid_mode="from_grid", scheduler_engine="milp",
+                           charge_to_full_on_negative_price=True,
+                           battery_capacity_kwh=10, safe_power_kw=5)
+        state = EMSState(battery_soc_pct=30, slot_prices_today=prices, current_hour=6)
+        result = calculate_schedule(config, state)
+        assert all(result.scheduled_slots.get(i) == "charge" for i in range(10, 14))
+
+
+class TestMILPSolverFaults:
+    """What a failing solve means for the rest of the session."""
+
+    _ARGS = types.MappingProxyType(dict(
+        remaining=[(i, 0.1) for i in range(24)], current_kwh=3.0,
+        num_slots=24, current_slot=0, minutes_per_slot=60.0,
+        reserve_target=5.0, pv_confidence=1.0))
+
+    @staticmethod
+    def _inputs():
+        return (EMSConfig(grid_mode="from_grid", battery_capacity_kwh=10,
+                          safe_power_kw=5, scheduler_engine="milp"),
+                EMSState(battery_soc_pct=30.0, slot_prices_today=[0.1] * 24,
+                         pv_hourly_kwh={}, current_hour=0))
+
+    def test_a_passing_os_error_does_not_switch_milp_off(self, monkeypatch):
+        """Out of memory starting the solver, a full temp directory: any
+        OSError was read as "the solver cannot run here" and MILP stayed off
+        until Home Assistant restarted.  Only a program that is missing or
+        not executable means that."""
+        import errno
+        pulp = pytest.importorskip("pulp")
+        mod = TestMILPStatusDiagnosis._fresh_milp()
+        if mod._pick_solver(pulp) is None:
+            pytest.skip("no LP solver available in this environment")
+        real = pulp.LpProblem.solve
+        calls = {"n": 0}
+
+        def flaky(self, solver=None, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError(errno.ENOMEM, "Cannot allocate memory")
+            return real(self, solver, **kwargs)
+
+        monkeypatch.setattr(pulp.LpProblem, "solve", flaky)
+        config, state = self._inputs()
+        assert mod.solve_schedule(config, state, **self._ARGS) is None   # greedy, this run
+        status = mod.milp_status()
+        assert status["state"] == "degraded", status
+        assert not mod._BROKEN_SOLVERS and not mod._MILP_DISABLED
+        assert mod.solve_schedule(config, state, **self._ARGS) is not None
+        assert mod.milp_status()["state"] == "active"
+
+    def test_a_program_that_cannot_be_executed_is_still_a_broken_solver(self, monkeypatch):
+        import errno
+        pulp = pytest.importorskip("pulp")
+        mod = TestMILPStatusDiagnosis._fresh_milp()
+
+        def wont_run(self, lp, **kwargs):
+            raise OSError(errno.ENOEXEC, "Exec format error")
+
+        monkeypatch.setattr(pulp.PULP_CBC_CMD, "actualSolve", wont_run)
+        config, state = self._inputs()
+        mod.solve_schedule(config, state, **self._ARGS)
+        assert "PULP_CBC_CMD" in mod._BROKEN_SOLVERS
+
+    def test_cbc_calling_a_solvable_model_infeasible_is_solved_again(self, monkeypatch):
+        """The model always has a solution, so "Infeasible" is the solver's
+        mistake.  The bundled CBC (2.10.3) makes it in its preprocessing on
+        about one random input in a thousand, and the run fell back to greedy.
+        It is solved once more without that step."""
+        pulp = pytest.importorskip("pulp")
+        mod = TestMILPStatusDiagnosis._fresh_milp()
+        if mod._pick_solver(pulp) is None or mod._MILP_SOLVER_NAME != "PULP_CBC_CMD":
+            pytest.skip("the bundled CBC is not the solver here")
+        real = pulp.PULP_CBC_CMD.actualSolve
+        tries = []
+
+        def wrong_once(self, lp, **kwargs):
+            plain = "preprocess off" not in (self.options or [])
+            tries.append(plain)
+            if plain:
+                lp.assignStatus(pulp.LpStatusInfeasible)
+                return pulp.LpStatusInfeasible
+            return real(self, lp, **kwargs)
+
+        monkeypatch.setattr(pulp.PULP_CBC_CMD, "actualSolve", wrong_once)
+        config, state = self._inputs()
+        assert mod.solve_schedule(config, state, **self._ARGS) is not None
+        assert tries == [True, False]
+        assert mod.milp_status()["state"] == "active"
+
+
+class TestMILPDoesNotBuyToThrowAway:
+    """The solver's "unused energy" term had no limit, so it could buy grid
+    energy and discard it.  At a negative price that paid: a battery that was
+    full came out as "charge".  Only solar the house does not use can go
+    unused now."""
+
+    @staticmethod
+    def _run(flag):
+        tomorrow = [0.20] * 24
+        for hour in (12, 13, 14):
+            tomorrow[hour] = -0.05
+        config = EMSConfig(
+            grid_mode="from_grid", scheduler_engine="milp",
+            battery_capacity_kwh=10, battery_discharge_min_pct=20,
+            battery_charge_max_pct=100, safe_power_kw=5,
+            inverter_max_power_kw=10, consumption_est_kwh=2.4, efficiency=0.9,
+            charge_to_full_on_negative_price=flag)
+        state = EMSState(battery_soc_pct=100, slot_prices_today=[0.20] * 24,
+                         slot_prices_tomorrow=tomorrow, current_hour=18)
+        return calculate_schedule(config, state)
+
+    def test_a_full_battery_is_not_charged_at_a_negative_price(self):
+        _milp_or_skip()
+        result = self._run(False)
+        assert result.scheduler_active == "milp"
+        charged = sorted(i for i, a in result.tomorrow_scheduled_slots.items()
+                         if a == "charge")
+        # 12:00 refills what the house used since yesterday; then it is full.
+        assert charged == [12], charged
+
+    def test_the_flag_still_takes_every_negative_slot(self):
+        _milp_or_skip()
+        charged = {i for i, a in self._run(True).tomorrow_scheduled_slots.items()
+                   if a == "charge"}
+        assert {12, 13, 14} <= charged
+
+
+class TestMILPBatteryAboveMaxSoc:
+    """The sun charges past Max SOC (it is the grid-charge ceiling).  The
+    model capped the battery at Max SOC from the first slot, so the energy
+    above it vanished from the plan — which then bought it back."""
+
+    def test_nothing_is_bought_while_the_battery_is_above_max_soc(self):
+        _milp_or_skip()
+        tomorrow = [0.30] * 24
+        tomorrow[2] = 0.10
+        config = EMSConfig(
+            grid_mode="from_grid", scheduler_engine="milp",
+            battery_capacity_kwh=20, battery_charge_max_pct=80,
+            battery_discharge_min_pct=20, safe_power_kw=5,
+            consumption_est_kwh=24)
+        state = EMSState(battery_soc_pct=100, slot_prices_today=[0.30] * 24,
+                         slot_prices_tomorrow=tomorrow, current_hour=23,
+                         pv_hourly_kwh={})
+        result = calculate_schedule(config, state)
+        assert result.scheduler_active == "milp"
+        # 02:00 is the cheapest slot, and the battery is at 85 % then.
+        assert result.tomorrow_scheduled_slots.get(2) != "charge"
+        for slot, action in result.tomorrow_scheduled_slots.items():
+            if action == "charge":
+                assert result.tomorrow_soc_trajectory[slot] <= 80.0 + 0.05, slot
+
+    def test_max_soc_below_min_soc_still_has_a_plan(self):
+        """The two settings allow it (Max from 30 %, Min up to 70 %)."""
+        _milp_or_skip()
+        config = EMSConfig(
+            grid_mode="from_grid", scheduler_engine="milp",
+            battery_capacity_kwh=20, battery_charge_max_pct=30,
+            battery_discharge_min_pct=35, safe_power_kw=2,
+            consumption_est_kwh=40)
+        for soc in (20, 32, 80):
+            state = EMSState(battery_soc_pct=soc, slot_prices_today=[0.1, 0.3] * 12,
+                             slot_prices_tomorrow=[0.2] * 24, current_hour=1,
+                             pv_hourly_kwh=make_pv_hourly(10.0))
+            assert calculate_schedule(config, state).scheduler_active == "milp", soc
+
+
+class TestTrajectoryBelowMinSoc:
+    """A battery below Min SOC stays where it is until something charges it
+    (the house runs on the grid).  The trajectory clamped every slot up to
+    Min SOC, so the card drew 20 % jumping to 35 % in the first slot with
+    nothing charging — a plan that was not there."""
+
+    @staticmethod
+    def _run(engine, tomorrow=None):
+        config = EMSConfig(
+            grid_mode="from_grid", scheduler_engine=engine,
+            battery_capacity_kwh=60, battery_discharge_min_pct=35,
+            safe_power_kw=5, consumption_est_kwh=12)
+        state = EMSState(battery_soc_pct=20,
+                         slot_prices_today=[0.30] * 20 + [0.10] * 4,
+                         slot_prices_tomorrow=tomorrow, current_hour=8)
+        return calculate_schedule(config, state)
+
+    @pytest.mark.parametrize("engine", ["greedy", "milp"])
+    def test_the_line_rises_only_where_a_charge_is_planned(self, engine):
+        if engine == "milp":
+            _milp_or_skip()
+        result = self._run(engine)
+        trajectory = result.soc_trajectory
+        for slot in range(8, 23):
+            if result.scheduled_slots.get(slot) != "charge":
+                assert trajectory[slot + 1] <= trajectory[slot] + 1e-9, (slot, trajectory[8:])
+        assert trajectory[8] == 20.0
+
+    def test_tomorrow_starts_where_today_ends(self):
+        """Nothing bought today (tomorrow is cheaper): tomorrow's line starts
+        at the real level, not at Min SOC."""
+        config = EMSConfig(
+            grid_mode="from_grid", battery_capacity_kwh=60,
+            battery_discharge_min_pct=35, safe_power_kw=5, consumption_est_kwh=12)
+        state = EMSState(battery_soc_pct=20, slot_prices_today=[0.40] * 24,
+                         slot_prices_tomorrow=[0.40] * 12 + [0.10] * 12,
+                         current_hour=20)
+        result = calculate_schedule(config, state)
+        assert result.scheduled_slots == {}
+        assert result.tomorrow_soc_trajectory[0] == 20.0
+        first = min(i for i, a in result.tomorrow_scheduled_slots.items() if a == "charge")
+        assert max(result.tomorrow_soc_trajectory[:first + 1]) == 20.0
+
+
+class TestBadInputsDoNotRaise:
+    """Inputs that raised instead of giving a plan."""
+
+    def test_a_missing_price_tomorrow_with_a_flexible_load(self):
+        """Today's price list was filtered for None, tomorrow's was not: with
+        a flexible load enabled the overlay sorted None against floats —
+        TypeError, and no schedule at all."""
+        load = FlexibleLoadConfig(enabled=True, name="EV", switch_entity="switch.ev",
+                                  rated_power_kw=3.7)
+        prices = [0.3] * 8 + [0.1] * 8 + [0.4] * 8
+        tomorrow = [None if i in (10, 20) else p for i, p in enumerate(prices)]
+        for mode in ("from_grid", "both"):
+            config = default_config(grid_mode=mode, flexible_loads=[load])
+            state = default_state(battery_soc_pct=30.0, slot_prices_today=prices,
+                                  slot_prices_tomorrow=tomorrow, current_hour=6)
+            result = calculate_schedule(config, state)
+            for slots in result.tomorrow_load_slots.values():
+                assert not {10, 20} & set(slots)
+
+    @pytest.mark.parametrize("engine", ["greedy", "milp"])
+    @pytest.mark.parametrize("mode", ["from_grid", "to_grid", "both"])
+    def test_efficiency_zero_gives_no_plan_and_says_why(self, engine, mode):
+        """ZeroDivisionError in greedy `both`.  The setting starts at 0.70, so
+        0 is a damaged option: no plan, and the reason says so."""
+        config = default_config(grid_mode=mode, scheduler_engine=engine, efficiency=0.0)
+        state = default_state(battery_soc_pct=30.0, current_hour=6,
+                              slot_prices_today=[0.3] * 8 + [0.1] * 8 + [0.4] * 8)
+        result = calculate_schedule(config, state)
+        assert result.scheduled_slots == {}
+        assert "efficiency" in result.schedule_reason.lower()
+
+    def test_override_entries_that_are_not_slot_and_action_are_left_out(self):
+        """The overrides are stored options written by a service call.  A
+        list as the action raised TypeError, a key like "abc" ValueError —
+        and the schedule update with it."""
+        overrides = {"abc": "charge", 5: ["charge"], 6: None, "7": "charge",
+                     8: "discharge", 9: "charge"}
+        merged, dropped = ems.merge_slot_overrides(
+            {3: "charge"}, overrides, "from_grid",
+            {i: 0.2 for i in range(24)}, lambda charge, discharge: (charge, discharge))
+        assert merged == {3: "charge", 7: "charge", 9: "charge"}
+        assert dropped == []

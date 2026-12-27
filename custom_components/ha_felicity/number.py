@@ -19,6 +19,42 @@ from .coordinator import HA_FelicityCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
+#: Polls in a row that must agree before the battery's voltage class (48 V or
+#: high-voltage) is believed.  One wrong reading (raw 0x7FFF = 3276.7 V) used to
+#: switch the range and rewrite the stored voltage settings: 58 / 50 V became
+#: 300 / 300 and, one poll later, 60 / 60.
+VOLTAGE_CLASS_CONFIRM_POLLS = 3
+#: From this voltage up the pack is high-voltage.
+HV_BATTERY_MIN_V = 300
+#: Above this (or at/below 0) a reading is not a battery voltage at all.
+MAX_BATTERY_V = 1000
+
+
+class _BatteryVoltageClass:
+    """The battery's voltage class, changed only by readings that hold."""
+
+    def __init__(self) -> None:
+        self.is_high_voltage: bool | None = None  # None until confirmed
+        self._candidate: bool | None = None
+        self._polls = 0
+
+    def update(self, voltage) -> bool | None:
+        """Take one poll's battery voltage; return the confirmed class."""
+        if (isinstance(voltage, bool) or not isinstance(voltage, (int, float))
+                or not 0 < voltage <= MAX_BATTERY_V):
+            return self.is_high_voltage  # impossible reading: not counted
+        is_hv = voltage >= HV_BATTERY_MIN_V
+        if is_hv == self.is_high_voltage:
+            self._candidate, self._polls = None, 0
+            return self.is_high_voltage
+        if is_hv != self._candidate:
+            self._candidate, self._polls = is_hv, 0
+        self._polls += 1
+        if self._polls >= VOLTAGE_CLASS_CONFIRM_POLLS:
+            self.is_high_voltage = is_hv
+            self._candidate, self._polls = None, 0
+        return self.is_high_voltage
+
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities
@@ -284,6 +320,7 @@ class HA_FelicityNumber(CoordinatorEntity, NumberEntity):
         self._key = key
         self._info = info
         self._dynamic_battery = info.get("dynamic_battery", False)
+        self._voltage_class = _BatteryVoltageClass()
         self._default_min = info.get("min", 0)
         self._default_max = info.get("max", 100)
         self._attr_unique_id = f"{entry.entry_id}_{key}"
@@ -310,11 +347,11 @@ class HA_FelicityNumber(CoordinatorEntity, NumberEntity):
         """Adjust min/max based on detected battery voltage system."""
         if not self.coordinator.data:
             return
-        battery_voltage = self.coordinator.data.get("battery_nominal_voltage")
-        if battery_voltage is None:
+        is_hv = self._voltage_class.update(self.coordinator.data.get("battery_nominal_voltage"))
+        if is_hv is None:
             return
 
-        if battery_voltage >= 300:
+        if is_hv:
             new_min, new_max = 300, 448
         else:
             new_min, new_max = self._default_min, self._default_max
@@ -373,6 +410,7 @@ class HA_FelicityInternalNumber(CoordinatorEntity, NumberEntity):
         self._attr_native_max_value = max_val
         self._attr_native_step = step
         self._dynamic_range = dynamic_range
+        self._voltage_class = _BatteryVoltageClass()
 
         if unit:
             self._attr_native_unit_of_measurement = unit
@@ -441,12 +479,14 @@ class HA_FelicityInternalNumber(CoordinatorEntity, NumberEntity):
         if not self.coordinator.data:
             return
         battery_voltage = self.coordinator.data.get("battery_nominal_voltage")
-
-        if battery_voltage is None:
+        # The range, and with it the stored setting, follows the battery's
+        # voltage class only once that class has held for several polls.
+        is_hv = self._voltage_class.update(battery_voltage)
+        if is_hv is None:
             return
 
         # Example logic: 48V system vs 300-400V high-voltage
-        if battery_voltage >= 300:  # High-voltage system (e.g., Felicity HV packs)
+        if is_hv:  # High-voltage system (e.g., Felicity HV packs)
             new_min = 300
             new_max = 448
         else:  # Low-voltage (48V typical)
@@ -463,8 +503,9 @@ class HA_FelicityInternalNumber(CoordinatorEntity, NumberEntity):
             if current_val is not None and (current_val < new_min or current_val > new_max):
                 clamped = max(new_min, min(new_max, current_val))
                 _LOGGER.warning(
-                    "Voltage option '%s' value %s is outside new range [%d-%d] (battery system: %dV) — clamping to %d",
-                    self._option_key, current_val, new_min, new_max, int(battery_voltage), clamped,
+                    "Voltage option '%s' value %s is outside new range [%d-%d] (battery system: %s) — clamping to %d",
+                    self._option_key, current_val, new_min, new_max,
+                    "high-voltage" if is_hv else "48 V", clamped,
                 )
                 updated_options = dict(self._entry.options)
                 updated_options[self._option_key] = clamped

@@ -285,6 +285,115 @@ behaviour, the simulator is the gate that decides whether you were right.
       deviation correction (C7) was off whenever the curve was synthesized.
       It now uses `dataclasses.replace`.
 
+17. **What the control loop does when something around the plan goes wrong
+    (Dec 2026 audit).**  None of this changes a plan; it is about what reaches
+    the inverter.  Pinned by `tests/test_control_loop_audit.py` (replays).
+    - **No price → idle after 5 minutes.**  When the price entity is
+      unavailable, or lacks its min / average / max, the plan and the state
+      decision are skipped — and nothing used to end an action that was
+      running: a 30-minute charge override ran for 2.5 hours at 0.45 in
+      replay.  After `PRICE_OUTAGE_GRACE_S` (300 s) a charging or discharging
+      inverter goes idle through the normal transition; status `no_price`.  A
+      shorter outage (the price integration reloading) changes nothing.  The
+      plan resumes on the first poll with a price.
+    - **A planner failure is visible and idle.**  An exception in the plan
+      step is logged with its traceback (the same error at most once per 10
+      minutes), the plan and the flexible-load schedule are cleared, status
+      `error`, reason "Planner error: <type> — inverter idle; see the log",
+      and the state decision returns idle (also in manual price mode).  It is
+      retried every poll.  Before, any `ValueError` anywhere in the control
+      block was swallowed without a log line and the inverter stayed in its
+      last state.
+    - **Slot overrides are cleaned wherever they enter** (service call, the
+      stored options at start, rotation): only `today` / `tomorrow` entries
+      whose key is a slot number and whose value is `charge` or `discharge`
+      survive; one WARNING names what was dropped.  `ems.merge_slot_overrides`
+      skips a malformed entry too.
+    - **A missed read is not a reading.**  A poll that did not read the grid
+      current leaves safe power exactly as it was (no cut, no return to the
+      Power Level, no load shed or let back) — it used to read 0 A and put a
+      throttled battery back to full power.  A poll that did not read the SOC
+      uses the last one read for `max(60 s, 3 polls)`; after that the SOC is
+      unknown → idle, as before.  The staleness guard still counts from the
+      last poll that READ a SOC.
+    - **A failed safe-power write is retried next poll**; it used to be
+      recorded as applied and followed by the 30 s settle wait.
+    - **An override that is held back says so.**  A sell override at or below
+      the reserve (auto) or Min SOC (manual), or a charge override on a full
+      battery, is not executed — unchanged — and the reason now reads "Manual
+      override: discharge held — battery at the reserve (50 %)".
+    - **Flexible loads are scheduled in auto price mode only.**  Switching to
+      manual clears their schedule (EV Boost still works), and a load schedule
+      belongs to the day it was planned for: without a new plan it is dropped
+      at the day change instead of being replayed.
+    - **Rule 1 weekday mask on T-REX-25/50 and IVGM** is `eco_effectiveweek`,
+      one mask for all six rules.  The EMS reads it for the window warning and
+      never writes it: `rule1_weekday = auto` does nothing on those models
+      and says so once.  The window check (section 8) now runs on those
+      models at all — it read the T-REX-5/10 key and returned early.
+    - **Read groups after a link drop.**  The run of silent reads on which a
+      poll is given up is the link's, not the groups': it is not split or
+      struck unless the same groups were also given up in the previous poll.
+    - **Not fixed — the consumption-deviation correction does not engage.**
+      Each re-plan starts its trajectory at the current SOC, and the SOC
+      moving is what triggers the re-plan, so "actual below predicted" never
+      holds for 30 minutes (0 of 1440 polls with 6 kW unplanned for 4 hours).
+      Keeping a reference trajectory across re-plans made it engage — also on
+      a sunny day without any unplanned load (forecast shape vs sky), on a
+      throttled charge and on an EMS-scheduled car — so it was not shipped.
+      It needs a measure of consumption itself, not SOC against a plan.
+
+18. **Scheduler corrections (Dec 2026 audit).**  Every scenario that existed
+    before gives the same plan; each item has a new scenario and/or test.
+    - **"Discharge to make room for negative prices" changes nothing on a day
+      without negative prices.**  With it on and nothing selected for today
+      (today dear, tomorrow cheap), greedy's re-shop after validation ran
+      without its price ceiling and bought today's dear slots.  No selection
+      → no re-shop.  (`make_room_flag_no_dear_reshop`)
+    - **A reserve target above Max SOC buys nothing it cannot store.**  The
+      deficit is measured against what charging can reach (`min(reserve, Max
+      SOC)`); the reserve shown on the card and the floor for selling stay
+      what the user set.  Before, greedy booked the current slot as "charge"
+      on every re-plan with the battery already at Max SOC.
+      (`reserve_above_max_soc_buys_nothing`)
+    - **MILP keeps every charge window the solver used.**  The slot
+      extraction capped the whole day at one battery of room, cheapest first;
+      on a battery the house empties between a cheap night and a cheaper
+      midday it kept only the midday.  Each battery cycle of the solver's
+      plan (cut where its SOC is at Min SOC) now gets its own room.  A day
+      whose charge fits one battery is extracted as before.
+      (`two_charge_windows_small_battery`)
+    - **Spill reduction counts the house.**  A charge is moved to an
+      equal-or-cheaper slot only when that still saves money once the grid
+      the house draws at an empty battery is counted — a night charge is not
+      moved into a marginally cheaper midday while the dear morning is left
+      on the grid.  The pass is also ~30× cheaper to run (partial
+      simulations); the search and its other guards are unchanged.
+    - **Sell-only never charges.**  "Charge to full on negative prices"
+      marked every negative slot as charge in the MILP also in `to_grid`; it
+      now applies only where the mode may charge, as in greedy.
+      (`to_grid_negative_prices_never_charge`)
+    - **MILP: only unused solar can go unused.**  The solver's curtailment
+      term is bounded by the slot's PV surplus, so grid energy cannot be
+      bought and discarded (it paid at a negative price: a full battery came
+      out as charge).  A battery above Max SOC keeps its energy; nothing is
+      bought until the house has used it down to Max SOC.  Max SOC below Min
+      SOC: Min SOC wins.  (`full_battery_negative_tomorrow_no_phantom_charge`,
+      `battery_above_max_soc_not_recharged`)
+    - **MILP availability.**  Only a solver program that is missing or cannot
+      be executed disables that solver; any other OS error is one failed
+      solve (greedy for that run).  A CBC "Infeasible" is solved once more
+      without preprocessing — the model always has a solution, and CBC
+      2.10's preprocessing gets it wrong on about 1 input in 1,000.
+    - **The SOC line shows a battery below Min SOC where it is**, until a
+      planned charge raises it (it jumped to Min SOC in the first slot).
+      (`battery_below_min_soc_line_stays_put`)
+    - **Bad input gives no plan or is skipped, never an exception**: a missing
+      price in tomorrow's list with a flexible load, an efficiency of 0, a
+      malformed slot override.
+    - Not done: the Tomorrow preview still re-decides tomorrow's slots
+      instead of showing the two-day selector's.
+
 ---
 
 ## 0. Which inverter the EMS is driving
@@ -433,7 +542,7 @@ These three settings control behavior during negative electricity prices (when y
 | Setting | Options | Default | How It's Used |
 |---|---|---|---|
 | **rule1_time_window** | manual/auto | manual | `auto` writes Rule 1 start=00:00, stop=23:59 every cycle. When `manual`, the user manages the inverter's Rule 1 time window — if it's too restrictive, the EMS plans actions the inverter silently ignores. |
-| **rule1_weekday** | manual/auto | manual | `auto` writes Rule 1 effective_week=0x7F (all 7 days) every cycle. |
+| **rule1_weekday** | manual/auto | manual | `auto` writes Rule 1 effective_week=0x7F (all 7 days) every cycle — on T-REX-5/6/10. On T-REX-25/50 and IVGM the mask is shared by all six rules and is never written (decision 17). |
 
 If scheduled actions fall outside the inverter's Rule 1 window, the integration detects this and surfaces a `rule1_window_warning` banner on the EMS card.
 
@@ -829,7 +938,7 @@ A hash of the schedule inputs (grid mode, SOC to 0.1%, today's and tomorrow's pr
 
 This is what makes the EMS react to new information as it arrives rather than on a fixed timer: tomorrow's prices publishing (~13:00), a revised solar forecast, or the SOC moving because an EV started charging all change the hash and trigger an immediate re-plan on the next 10 s tick. `pv_forecast_tomorrow` was added to the hash in Sept 2026 — it became a first-class input to *today's* plan when the self-consumption top-off gained the horizon-need cap (decision #15), so a front moving in must re-plan today immediately instead of waiting for the next slot boundary.
 
-Sustained-load detection is separate and deliberately slower: the coordinator only hands the algorithm a `predicted_soc_pct` (which enables the consumption-deviation correction) once the actual SOC has run significantly below the predicted trajectory for `DEVIATION_MIN_DURATION_S` = **30 minutes**. That filters kettles and oven preheats while still catching a real EV or air-conditioning load, and it resets the moment consumption returns to trend.
+Sustained-load detection is separate and deliberately slower: the coordinator only hands the algorithm a `predicted_soc_pct` (which enables the consumption-deviation correction) once the actual SOC has run significantly below the predicted trajectory for `DEVIATION_MIN_DURATION_S` = **30 minutes**. That filters kettles and oven preheats while still catching a real EV or air-conditioning load, and it resets the moment consumption returns to trend. **In practice it does not engage (Dec 2026 audit, decision 17)**: the trajectory it compares with is replaced by every re-plan, and a moving SOC is what triggers the re-plan.
 
 ### Slot Override Validation
 
@@ -898,6 +1007,8 @@ The Economic-mode watchdog judges the inverter by the current poll's read, so it
 
 If the last successful Modbus read was more than a configurable threshold ago, the scheduler refuses to re-plan — it keeps the last valid schedule rather than making decisions on stale data.
 
+A single poll that misses the SOC's register group is not "stale": the last SOC read is used for `max(60 s, 3 polls)` (decision 17).
+
 ### Unresponsive Inverter Backoff
 
 When **3 consecutive** register reads get no response at all (a timeout, not a Modbus exception reply), the poll cycle is abandoned:
@@ -927,7 +1038,9 @@ Every cycle, `_check_rule1_window_conflict` compares the set of intended action 
 
 - `start_time == stop_time` is treated as "all day"
 - A full 0x7F weekday mask means "all days"
-- Weekday mapping: inverter bit0=Sunday..bit6=Saturday, mapped from Python `isoweekday() % 7`
+- The mask is read through the model's own register: `econ_rule_1_effective_week` on T-REX-5/6/10, `eco_effectiveweek` (all six rules) on T-REX-25/50 and IVGM.
+- Weekday mapping: from the model's map (bit 0 = Sunday where the map names the days). Where it does not (IVGM — only 127 has been seen), a mask other than 0x7F is reported as "restricted" without naming days.
+- The log gets the warning once a day per window; the card shows the banner for as long as the conflict lasts.
 
 Any mismatch produces a `rule1_window_warning` attribute on `schedule_status`, rendered as a banner in the EMS card. This prevents the silent failure where the EMS plans to act, writes the register, but the inverter ignores it because the action falls outside its configured Rule 1 window.
 
@@ -962,7 +1075,7 @@ Before 23 Oct 2026 it cut from 80 % of the limit, aimed at 80 %, climbed back 1 
 
 Recovery runs in reverse: a shed load that fits comes back first, and only then does the battery limit return to the user's Power Level (one write, once the full level fits).  In a charge slot with the EV on a tight connection that means the battery gets its Power Level back and the EV waits until it fits.
 
-**Why one step.** A battery kW is spread over the inverter's phases, so cutting 1 kW lowers each phase by `1000 / (230 × phases)` A (4.3 A on a 1-phase model, 1.45 A on a 3-phase one; phases per model in `const.INVERTER_PHASES`). Cutting exactly the excess in one write brings the current inside the limit on the next cycle; the old 2 kW-per-cycle staircase took ~40 s to come down from 8 kW, over the limit the whole time. Cut down, recover gently: the way back up stays +1 kW per cycle.
+**Why one step.** A battery kW is spread over the inverter's phases, so cutting 1 kW lowers each phase by `1000 / (230 × phases)` A (4.3 A on a 1-phase model, 1.45 A on a 3-phase one; phases per model in `const.INVERTER_PHASES`). Cutting exactly the excess in one write brings the current inside the limit on the next cycle; the old 2 kW-per-cycle staircase took ~40 s to come down from 8 kW, over the limit the whole time. The way back up is one write too, once the full Power Level fits (23 Oct 2026).
 
 ---
 

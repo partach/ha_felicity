@@ -31,16 +31,21 @@ against each other.
 
 from __future__ import annotations
 
+import asyncio
+import functools
+import importlib.util as ilu
 import pathlib
 import re
 import sys
+import types
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 const = sys.modules["custom_components.ha_felicity.const"]
 
-_FRONTEND = (pathlib.Path(__file__).parent.parent / "custom_components" /
-             "ha_felicity" / "frontend")
+_PKG = pathlib.Path(__file__).parent.parent / "custom_components" / "ha_felicity"
+_FRONTEND = _PKG / "frontend"
 
 
 def _slug(name: str) -> str:
@@ -186,6 +191,150 @@ def test_shortest_match_wins_for_every_card_key(model):
             f"{model}: {key} would resolve to {winner!r} (candidates "
             f"{sorted(matches)}) — the shortest-match rule picks the wrong entity"
         )
+
+
+# ── every entity of the device, not only the register sensors ───────────────
+#
+# The card looks through ALL entities of the device: the integration's own
+# settings (number / select / text), buttons and the time / date registers sit
+# in the same list as the sensors.  The check above knows only the register and
+# combined sensors, so it could not see that the setting "Battery Capacity"
+# (number, kWh) has exactly the entity_id of the SOC sensor "Battery Capacity"
+# but for the domain — the same length, so "shortest" did not decide and HA's
+# registry order did.  Below, the entity list is built by running each
+# platform's real async_setup_entry.
+
+_PLATFORMS = ("sensor", "number", "select", "text", "button", "time", "date")
+_TITLE = "Felicity Inverter"
+
+
+class _AnyMeta(type):
+    def __getattr__(cls, name):            # NumberMode.BOX, EntityCategory.CONFIG …
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return name.lower()
+
+
+class _Any(metaclass=_AnyMeta):
+    """Stands in for any Home Assistant class a platform builds on."""
+
+    def __init__(self, *args, **kwargs):
+        if args:
+            self.coordinator = args[0]
+
+
+class _AnyModule(types.ModuleType):
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        cls = _AnyMeta(name, (_Any,), {})
+        setattr(self, name, cls)
+        return cls
+
+
+@functools.cache
+def _platform(name: str):
+    """A private copy of a platform module, loaded against the stand-ins."""
+    stubs = {f"homeassistant.components.{p}": _AnyModule(p) for p in _PLATFORMS}
+    for dotted in ("homeassistant.config_entries", "homeassistant.helpers.entity",
+                   "homeassistant.helpers.update_coordinator",
+                   "custom_components.ha_felicity.coordinator"):
+        stubs[dotted] = _AnyModule(dotted)
+    core = _AnyModule("homeassistant.core")
+    core.callback = lambda fn: fn
+    stubs["homeassistant.core"] = core
+    with patch.dict(sys.modules, stubs):
+        spec = ilu.spec_from_file_location(
+            f"custom_components.ha_felicity._contract_{name}", _PKG / f"{name}.py")
+        module = ilu.module_from_spec(spec)
+        module.__package__ = "custom_components.ha_felicity"
+        spec.loader.exec_module(module)
+    return module
+
+
+@functools.cache
+def _device_entity_ids(model: str) -> tuple[str, ...]:
+    """The entity_ids Home Assistant gives a fresh install of this model."""
+    registry = const.MODEL_REGISTRY[model]
+    entry = types.SimpleNamespace(entry_id="e1", title=_TITLE, options={},
+                                  data={const.CONF_INVERTER_MODEL: model})
+    coordinator = MagicMock(register_map=registry["registers"],
+                            model_combined=registry.get("combined") or {},
+                            inverter_model=model, config_entry=entry, data={})
+    hass = types.SimpleNamespace(data={const.DOMAIN: {entry.entry_id: coordinator}})
+    ids: list[str] = []
+    for platform in _PLATFORMS:
+        created: list = []
+        asyncio.run(_platform(platform).async_setup_entry(hass, entry, created.extend))
+        ids.extend(f"{platform}.{_slug(entity._attr_name)}" for entity in created)
+    return tuple(ids)
+
+
+def _flow_card_prefers_sensors_on_a_tie() -> bool:
+    src = (_FRONTEND / "ha_felicity.js").read_text(encoding="utf-8")
+    return 'isSensor(eid) !== isSensor(best)' in src
+
+
+def test_the_entity_list_is_the_real_one():
+    """Guards the list builder itself: it must see sensors AND settings."""
+    ids = _device_entity_ids(const.INVERTER_MODEL_TREX_TEN)
+    prefix = _slug(_TITLE)
+    for expected in (f"sensor.{prefix}_battery_capacity", f"number.{prefix}_battery_capacity",
+                     f"number.{prefix}_power_level", f"select.{prefix}_grid_mode",
+                     f"sensor.{prefix}_schedule_status", f"sensor.{prefix}_total_pv_power",
+                     f"time.{prefix}_rule_1_start_time"):
+        assert expected in ids, f"{expected} missing from the built entity list"
+    assert len(ids) > 300
+
+
+def _flow_card_keys() -> set[str]:
+    """Every key the energy-flow card resolves to an entity."""
+    src = (_FRONTEND / "ha_felicity.js").read_text(encoding="utf-8")
+    return set(re.findall(
+        r"_(?:getValue|getState|getPower|getRawPower|isUnavailable)\(\s*['\"]([a-z0-9_]+)['\"]", src))
+
+
+def test_the_card_key_scan_finds_the_keys():
+    keys = _flow_card_keys()
+    assert set(_REQUIRED) <= keys
+    assert {"power_level", "max_amperage_per_phase", "current_price"} <= keys   # settings too
+
+
+@pytest.mark.parametrize("model", list(const.SUPPORTED_MODELS))
+def test_card_keys_resolve_to_one_entity_among_all_the_devices_entities(model):
+    """The card's rule, applied to every entity of the device.
+
+    Shortest match first; among equally short ones the sensor.  Without the
+    second half, `battery_capacity` is a tie on EVERY model (the kWh setting
+    against the SOC sensor) and whichever HA registered first was shown as the
+    state of charge.
+    """
+    ids = _device_entity_ids(model)
+    for key in sorted(_flow_card_keys()):
+        matches = [eid for eid in ids if eid.endswith(f"_{key}")]
+        if not matches:
+            assert key not in _required(model), f"{model}: {key} unresolvable"
+            continue
+        shortest = sorted(eid for eid in matches if len(eid) == min(map(len, matches)))
+        if key in _required(model):
+            assert all(eid.split(".", 1)[1] == f"{_slug(_TITLE)}_{key}" for eid in shortest), (
+                f"{model}: {key} would resolve among {shortest} — not the entity "
+                "named for it")
+        if len(shortest) == 1:
+            continue            # e.g. a T-REX-10 BMS discharge depth is a number
+        # A tie.  The sensor is taken, so that has to be the entity meant:
+        # the key must be a measurement, with exactly one sensor in the tie.
+        assert key in _EXPECTED_KIND, (
+            f"{model}: {key} is not a measurement, yet matches {shortest}, all "
+            "equally long — the card's sensor preference would pick the sensor")
+        sensors = [eid for eid in shortest if eid.startswith("sensor.")]
+        assert len(sensors) == 1, (
+            f"{model}: {key} matches {shortest}, all equally long, and not "
+            "exactly one of them is a sensor — the card cannot tell them apart")
+        assert _flow_card_prefers_sensors_on_a_tie(), (
+            f"{model}: {key} matches {shortest}, all equally long, and "
+            "ha_felicity.js does not prefer the sensor — HA's registry order "
+            "would decide which one the card shows")
 
 
 @pytest.mark.parametrize("model", list(const.SUPPORTED_MODELS))

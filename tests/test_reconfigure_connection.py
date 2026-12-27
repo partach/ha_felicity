@@ -32,6 +32,10 @@ class _ModbusException(Exception):
     pass
 
 
+class _AbortFlow(Exception):
+    """Home Assistant's AbortFlow: ends the flow, shows the reason."""
+
+
 class _ConfigFlow:
     """What config_flow.py uses of Home Assistant's ConfigFlow."""
 
@@ -46,6 +50,16 @@ class _ConfigFlow:
 
     def _get_reconfigure_entry(self):
         return self._test_entry
+
+    def async_create_entry(self, **kwargs):
+        return {"type": "create_entry", **kwargs}
+
+    def _async_abort_entries_match(self, match):
+        """Home Assistant aborts the flow when an existing entry's data holds
+        every item of `match`."""
+        for data in getattr(self, "_existing_entries", ()):
+            if all(data.get(key) == value for key, value in match.items()):
+                raise _AbortFlow("already_configured")
 
 
 def _module(name, **attrs):
@@ -201,3 +215,106 @@ def test_an_entry_without_a_model_is_tested_with_the_default_one():
     assert tested[const.CONF_INVERTER_MODEL] == const.DEFAULT_INVERTER_MODEL
     # ... but the default is not written into the stored entry.
     assert const.CONF_INVERTER_MODEL not in result["data_updates"]
+
+
+# ---------------------------------------------------------------------------
+# Setup steps (Dec 2026 audit)
+# ---------------------------------------------------------------------------
+
+def _setup_flow(existing=()):
+    flow = _flow(TCP_ENTRY)
+    flow._existing_entries = [dict(e) for e in existing]
+    flow._user_input = {const.CONF_INVERTER_MODEL: const.INVERTER_MODEL_TREX_TEN}
+    return flow
+
+
+def test_the_same_inverter_cannot_be_added_twice_over_tcp():
+    """Two entries for one inverter are two control loops writing the same
+    Rule 1.  The abort happens before the link is even tested."""
+    flow = _setup_flow([TCP_ENTRY])
+    again = {"name": "Second", const.CONF_HOST: "192.168.1.50", const.CONF_PORT: 502,
+             const.CONF_SLAVE_ID: 1}
+    with pytest.raises(_AbortFlow):
+        asyncio.run(flow.async_step_tcp(again))
+    flow._async_test_tcp_connection.assert_not_awaited()
+
+
+def test_a_second_inverter_behind_the_same_gateway_is_accepted():
+    flow = _setup_flow([TCP_ENTRY])
+    other = {"name": "Second", const.CONF_HOST: "192.168.1.50", const.CONF_PORT: 502,
+             const.CONF_SLAVE_ID: 2}
+    result = asyncio.run(flow.async_step_tcp(other))
+    assert result["type"] == "create_entry"
+    assert result["data"][const.CONF_SLAVE_ID] == 2
+
+
+def test_the_same_inverter_cannot_be_added_twice_over_serial():
+    flow = _setup_flow([SERIAL_ENTRY])
+    again = {"name": "Second", const.CONF_SERIAL_PORT: SERIAL_ENTRY[const.CONF_SERIAL_PORT],
+             const.CONF_SLAVE_ID: 1, const.CONF_BAUDRATE: 2400, const.CONF_PARITY: "N",
+             const.CONF_STOPBITS: 1, const.CONF_BYTESIZE: 8}
+    with pytest.raises(_AbortFlow):
+        asyncio.run(flow.async_step_serial(again))
+    flow._async_test_serial_connection.assert_not_awaited()
+
+
+def test_the_config_flow_loads_without_pyserial():
+    """`import serial.tools.list_ports` at module level made the TCP setup,
+    the reconfigure step and the options flow fail to load on an installation
+    without pyserial.  It is imported only where the port list is built."""
+    source = (_PKG / "config_flow.py").read_text()
+    module_level = [line for line in source.splitlines()
+                    if line.startswith(("import serial", "from serial"))]
+    assert module_level == []
+    with patch.dict(sys.modules, {"serial": None, "serial.tools": None,
+                                  "serial.tools.list_ports": None}):
+        assert CF._list_serial_ports() == []
+
+
+def test_the_port_list_comes_from_pyserial_when_it_is_there():
+    port = SimpleNamespace(device="/dev/ttyUSB0", description="USB-RS485", manufacturer="FTDI")
+    list_ports = types.ModuleType("serial.tools.list_ports")
+    list_ports.comports = lambda: [port]
+    tools = types.ModuleType("serial.tools")
+    tools.list_ports = list_ports
+    serial = types.ModuleType("serial")
+    serial.tools = tools
+    with patch.dict(sys.modules, {"serial": serial, "serial.tools": tools,
+                                  "serial.tools.list_ports": list_ports}):
+        assert CF._list_serial_ports() == [port]
+
+
+class _Client:
+    """A pymodbus 3.x client: close() is synchronous and returns None."""
+
+    def __init__(self, *args, **kwargs):
+        self.connected = False
+        self.closed = 0
+
+    async def connect(self):
+        self.connected = True
+
+    async def read_holding_registers(self, **kwargs):
+        return SimpleNamespace(isError=lambda: False, registers=[1])
+
+    def close(self):
+        self.closed += 1
+
+
+def test_the_connection_test_closes_its_client(caplog):
+    """`await client.close()` awaited None: a TypeError, swallowed and logged
+    at debug on every connection test."""
+    import logging
+
+    flow = CF.HA_FelicityConfigFlow()
+    made = []
+
+    def factory(*args, **kwargs):
+        made.append(_Client())
+        return made[-1]
+
+    with patch.object(CF, "AsyncModbusTcpClient", factory), \
+            caplog.at_level(logging.DEBUG):
+        asyncio.run(flow._async_test_tcp_connection(dict(TCP_ENTRY)))
+    assert made[0].closed == 1
+    assert not [r for r in caplog.records if "Error closing" in r.getMessage()]

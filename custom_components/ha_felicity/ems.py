@@ -480,6 +480,21 @@ def _compute_reserve_target(
     return min(config.battery_capacity_kwh, dynamic_reserve)
 
 
+def _charge_target_kwh(config: EMSConfig, reserve_target: float) -> float:
+    """The reserve as far as CHARGING can reach it: capped at Max SOC.
+
+    The grid never charges above ``battery_charge_max_pct`` (the coordinator
+    starts no charge at or above it), so a reserve set higher is a shortfall
+    no charge slot can close.  Planning for it booked the current slot as
+    "charge" on every re-plan — the battery did nothing, a flexible load
+    switched on with it.  Only the deficit uses this; the reserve the plan
+    reports, and the floor selling keeps, stay what the user set (solar may
+    still fill the battery above Max SOC).
+    """
+    return min(reserve_target,
+               (config.battery_charge_max_pct / 100.0) * config.battery_capacity_kwh)
+
+
 def _consumption_deviation_kwh(
     state: EMSState,
     current_kwh: float,
@@ -789,7 +804,10 @@ def _compute_scheduled_soc_trajectory(
         elif action == "discharge" and soc > min_kwh:
             delta -= min(energy_per_slot, soc - min_kwh)
 
-        soc = max(min_kwh, min(cap, soc + delta))
+        # At Min SOC the house runs on the grid.  A battery already BELOW it
+        # stays where it is until a charge (or the sun) raises it - it used
+        # to be drawn jumping up to Min SOC in one slot with nothing charging.
+        soc = max(min(min_kwh, soc), min(cap, soc + delta))
 
     return trajectory
 
@@ -836,7 +854,18 @@ def merge_slot_overrides(
     """
     allowed = {"from_grid": {"charge"}, "to_grid": {"discharge"},
                "both": {"charge", "discharge"}}.get(grid_mode, set())
-    user = {int(i): a for i, a in (overrides or {}).items() if a in allowed}
+    # The overrides are stored options, written by a service call: one entry
+    # that is not "slot number -> action" is left out, not allowed to raise
+    # (a list as the action raised TypeError, a key like "abc" ValueError -
+    # and with it the whole schedule update).
+    user: dict[int, str] = {}
+    for key, action in (overrides or {}).items():
+        if not isinstance(action, str) or action not in allowed:
+            continue
+        try:
+            user[int(key)] = action
+        except (TypeError, ValueError):
+            continue
     merged = {i: a for i, a in scheduled.items() if i not in user}
     merged.update(user)
     dropped_ems: list[tuple[int, str]] = []
@@ -1792,12 +1821,15 @@ def select_unified_charge_slots(
         # only RAISE it, never lower it below the survival need.
         multiplier = 1.25 if optimization_priority == "self_consumption" else 1.0
         dynamic_tmr = min_kwh + tomorrow_reserve * multiplier
+        # Capped at Max SOC, like today's (_charge_target_kwh): charging
+        # cannot reach a reserve above it.
+        chargeable_kwh = (charge_max_pct / 100.0) * battery_capacity
         if reserve_target_pct > 0:
             fixed_floor = (reserve_target_pct / 100.0) * battery_capacity
             tomorrow_reserve_target = min(
-                battery_capacity, max(fixed_floor, dynamic_tmr))
+                chargeable_kwh, max(fixed_floor, dynamic_tmr))
         else:
-            tomorrow_reserve_target = min(battery_capacity, dynamic_tmr)
+            tomorrow_reserve_target = min(chargeable_kwh, dynamic_tmr)
         daytime_gap = max(0.0, day_consumption - tomorrow_pv)
         # PV surplus beyond consumption will charge the battery during the day,
         # reducing the need for grid charging overnight.
@@ -2188,7 +2220,9 @@ def _compute_tomorrow_schedule(
     min_kwh = (config.battery_discharge_min_pct / 100.0) * config.battery_capacity_kwh
     if today_soc_trajectory:
         midnight_pct = today_soc_trajectory[-1]
-        midnight_kwh = max(min_kwh, (midnight_pct / 100.0) * config.battery_capacity_kwh)
+        # Where today's trajectory ends - below Min SOC too, if nothing has
+        # bought the gap back by then.
+        midnight_kwh = max(0.0, (midnight_pct / 100.0) * config.battery_capacity_kwh)
     else:
         midnight_kwh = min_kwh
 
@@ -2395,7 +2429,8 @@ def _compute_tomorrow_soc_trajectory(
         elif action == "discharge" and soc > min_kwh:
             delta -= min(energy_per_slot, soc - min_kwh)
 
-        soc = max(min_kwh, min(cap, soc + delta))
+        # Below Min SOC the battery stays where it is (see today's trajectory).
+        soc = max(min(min_kwh, soc), min(cap, soc + delta))
 
     return trajectory
 
@@ -2551,7 +2586,12 @@ def _reduce_charge_spill(
     - negative-price slots (forced / revenue) and the currently-executing slot
       never move;
     - swaps run best-improvement-first, so the LAST redundant slot moves past
-      the PV peak while the earliest slots stay put (buffer preserved).
+      the PV peak while the earliest slots stay put (buffer preserved);
+    - the saving must still be there once the grid the house draws with the
+      battery empty is counted.  The charge cost alone said that moving a
+      0.05 night charge to a free 0.04 midday slot saves a cent per kWh — and
+      the house then ran the 0.40 morning on the grid (seen when the MILP
+      began to keep both charge windows of such a day).
 
     Shared post-processing: runs on the final schedule of BOTH engines.
     No-op whenever no relocation strictly improves cost (flat prices, no PV,
@@ -2569,63 +2609,182 @@ def _reduce_charge_spill(
     flat_cons = config.consumption_est_kwh / num_slots if num_slots else 0.0
     price_of = {i: p for i, p in remaining}
 
-    def measure(sched: dict[int, str]) -> tuple[float, float, float]:
-        """Simulate: returns (grid_cost, end_soc, min_soc)."""
+    # Per-slot inputs, worked out once.  Every candidate move used to re-run
+    # the whole day from these (16 passes x charge slots x free slots x a full
+    # simulation: 32,000 day simulations, 1.4 s, on a flat tariff with 33
+    # charge slots).  The search below is the same search with the same
+    # arithmetic in the same order - only work that cannot change its outcome
+    # is left out.
+    n = len(remaining)
+    pos = {idx: k for k, (idx, _) in enumerate(remaining)}
+    delta: list[float] = []     # PV minus consumption
+    gmax: list[float] = []      # what a charge can store in this slot
+    cprice: list[float] = []    # price a charge pays
+    pv_map = state.pv_hourly_kwh or {}
+    cons_map = state.consumption_hourly_kwh
+    for idx, price in remaining:
+        hour = int((idx * minutes_per_slot) / 60)
+        pv_kw = pv_map.get(hour, 0.0) * pv_confidence
+        if cons_map and hour in cons_map:
+            cons = cons_map[hour] * slot_h
+        else:
+            cons = flat_cons
+        delta.append(pv_kw * slot_h - cons)
+        if config.inverter_max_power_kw > 0:
+            grid_kw = min(config.safe_power_kw,
+                          max(0.0, config.inverter_max_power_kw - pv_kw))
+        else:
+            grid_kw = config.safe_power_kw
+        gmax.append(grid_kw * slot_h * eff)
+        cprice.append(price or 0.0)
+
+    def simulate(act: list[int]):
+        """One day: the battery after each slot, the charge cost so far, the
+        lowest level so far, each slot's own charge cost - and the same two
+        for what the house draws from the grid with the battery empty."""
         soc = current_kwh
         cost = 0.0
+        grid = 0.0
         low = soc
-        for idx, price in remaining:
-            hour = int((idx * minutes_per_slot) / 60)
-            pv_kw = (state.pv_hourly_kwh or {}).get(hour, 0.0) * pv_confidence
-            if state.consumption_hourly_kwh and hour in state.consumption_hourly_kwh:
-                cons = state.consumption_hourly_kwh[hour] * slot_h
-            else:
-                cons = flat_cons
-            soc += pv_kw * slot_h - cons
-            action = sched.get(idx)
-            if action == "charge":
-                if config.inverter_max_power_kw > 0:
-                    grid_kw = min(config.safe_power_kw,
-                                  max(0.0, config.inverter_max_power_kw - pv_kw))
-                else:
-                    grid_kw = config.safe_power_kw
-                stored = min(grid_kw * slot_h * eff, max(0.0, cap - soc))
-                cost += (stored / eff) * (price or 0.0)
+        socs: list[float] = []
+        costs: list[float] = []
+        lows: list[float] = []
+        incs: list[float] = []
+        grids: list[float] = []
+        gincs: list[float] = []
+        for k in range(n):
+            soc += delta[k]
+            a = act[k]
+            inc = 0.0
+            ginc = 0.0
+            if a == 1:
+                stored = min(gmax[k], max(0.0, cap - soc))
+                inc = (stored / eff) * cprice[k]
+                cost += inc
                 soc += stored
-            elif action == "discharge":
+            elif a == 2:
                 soc -= energy_per_slot
+            if soc < 0.0:
+                ginc = -soc * cprice[k]     # the battery is empty: the grid
+                grid += ginc
             soc = max(0.0, min(cap, soc))
             low = min(low, soc)
-        return cost, soc, low
+            socs.append(soc)
+            costs.append(cost)
+            lows.append(low)
+            incs.append(inc)
+            grids.append(grid)
+            gincs.append(ginc)
+        # tail_low[k]: the lowest level from slot k to the end of the day.
+        tail_low = [0.0] * (n + 1)
+        tail_low[n] = float("inf")
+        for k in range(n - 1, -1, -1):
+            tail_low[k] = min(socs[k], tail_low[k + 1])
+        return socs, costs, lows, incs, tail_low, grids, gincs
+
+    def actions() -> list[int]:
+        act = [0] * n
+        for idx, a in scheduled.items():
+            k = pos.get(idx)
+            if k is not None:
+                act[k] = 1 if a == "charge" else 2 if a == "discharge" else 0
+        return act
 
     moved: list[tuple[int, int]] = []
-    base_cost, base_end, base_low = measure(scheduled)
+    if n == 0:
+        return scheduled
+    act = actions()
+    b_socs, b_costs, b_lows, _, _, b_grids, _ = simulate(act)
+    base_cost, base_end, base_low = b_costs[-1], b_socs[-1], b_lows[-1]
+    base_grid = b_grids[-1]
     for _ in range(16):  # each accepted move strictly lowers cost — converges
-        best = None  # (cost, end, low, src, dst)
+        best = None  # (cost, end, low, src, dst, grid)
+        # A cost only grows along the day unless a charge slot is paid for
+        # (negative price); then a dear start says nothing about the end.
+        cost_only_grows = all(cprice[k] >= 0 for k in range(n) if act[k] == 1)
         for src in sorted((i for i, a in scheduled.items() if a == "charge"),
                           reverse=True):
             p_src = price_of.get(src)
             if p_src is None or p_src < 0 or src <= current_slot:
                 continue
+            # The day without this charge: every move of it is this day plus
+            # one charge elsewhere, identical up to that slot.
+            ks = pos[src]
+            act[ks] = 0
+            (r_socs, r_costs, r_lows, r_incs, r_tail_low,
+             r_grids, r_gincs) = simulate(act)
             for dst, p_dst in remaining:
                 if dst in scheduled or p_dst is None or p_dst < 0:
                     continue
                 if p_dst > p_src + 1e-9:
                     continue
-                trial = dict(scheduled)
-                del trial[src]
-                trial[dst] = "charge"
-                c, e, lo = measure(trial)
+                kd = pos[dst]
+                if kd:
+                    soc, cost, low = r_socs[kd - 1], r_costs[kd - 1], r_lows[kd - 1]
+                    grid = r_grids[kd - 1]
+                else:
+                    soc, cost, low, grid = current_kwh, 0.0, current_kwh, 0.0
+                # Not acceptable below this level / at or above this cost.
+                low_floor = base_low - 0.01
+                cost_limit = base_cost - 0.005
+                if best is not None:
+                    cost_limit = min(cost_limit, best[0] - 1e-9)
+                if low < low_floor:
+                    continue
+                rejected = False
+                c = e = lo = g = 0.0
+                for k in range(kd, n):
+                    soc += delta[k]
+                    a = 1 if k == kd else act[k]
+                    if a == 1:
+                        stored = min(gmax[k], max(0.0, cap - soc))
+                        cost += (stored / eff) * cprice[k]
+                        soc += stored
+                    elif a == 2:
+                        soc -= energy_per_slot
+                    if soc < 0.0:
+                        grid += -soc * cprice[k]
+                    soc = max(0.0, min(cap, soc))
+                    if soc < low:
+                        low = soc
+                        if low < low_floor:
+                            rejected = True
+                            break
+                    if cost_only_grows and cost >= cost_limit:
+                        rejected = True
+                        break
+                    if soc == r_socs[k]:
+                        # Same battery level as the day without the move: the
+                        # rest of the day is that day's, slot for slot.
+                        # Added one by one, as a full simulation would:
+                        # sum() rounds differently, and a move exactly on
+                        # the threshold must not depend on that.
+                        c, g = cost, grid
+                        for j in range(k + 1, n):
+                            c += r_incs[j]
+                            g += r_gincs[j]
+                        e = r_socs[-1]
+                        lo = min(low, r_tail_low[k + 1])
+                        break
+                else:
+                    c, e, lo, g = cost, soc, low, grid
+                if rejected:
+                    continue
                 if (c < base_cost - 0.005
+                        and c + g < base_cost + base_grid - 0.005
                         and e >= base_end - 0.01
                         and lo >= base_low - 0.01
                         and (best is None or c < best[0] - 1e-9)):
-                    best = (c, e, lo, src, dst)
+                    best = (c, e, lo, src, dst, g)
+            act[ks] = 1
         if best is None:
             break
         base_cost, base_end, base_low = best[0], best[1], best[2]
+        base_grid = best[5]
         del scheduled[best[3]]
         scheduled[best[4]] = "charge"
+        act[pos[best[3]]] = 0
+        act[pos[best[4]]] = 1
         moved.append((best[3], best[4]))
     if moved:
         _LOGGER.info(
@@ -2657,6 +2816,15 @@ def calculate_schedule(config: EMSConfig, state: EMSState) -> ScheduleResult:
             result.reserve_target_pct = round(
                 (reserve_target / config.battery_capacity_kwh) * 100.0, 1,
             )
+        return result
+
+    if not config.efficiency > 0:
+        # No plan can be made with it (every kWh bought is divided by it; it
+        # raised ZeroDivisionError).  The setting's range starts at 0.70, so
+        # this is a damaged option: do nothing and say so.
+        result.status = "no_action_needed"
+        result.schedule_reason = (
+            "Battery efficiency is set to 0 — no plan is made until it is corrected")
         return result
 
     prices = state.slot_prices_today
@@ -2848,7 +3016,7 @@ def calculate_schedule(config: EMSConfig, state: EMSState) -> ScheduleResult:
             min_kwh_t = (config.battery_discharge_min_pct / 100.0) * config.battery_capacity_kwh
             if result.soc_trajectory:
                 midnight_pct = result.soc_trajectory[-1]
-                midnight_kwh_t = max(min_kwh_t, (midnight_pct / 100.0) * config.battery_capacity_kwh)
+                midnight_kwh_t = max(0.0, (midnight_pct / 100.0) * config.battery_capacity_kwh)
             else:
                 midnight_kwh_t = min_kwh_t
             pv_tmr_hourly = state.pv_hourly_kwh_tomorrow or {}
@@ -2913,7 +3081,10 @@ def calculate_schedule(config: EMSConfig, state: EMSState) -> ScheduleResult:
         # Today's confidence says nothing about tomorrow, so the forecast
         # stands as given.
         if state.slot_prices_tomorrow:
-            tmr_remaining = list(enumerate(state.slot_prices_tomorrow))
+            # A slot without a price is no slot (as for today): a None here
+            # made the price sort below raise TypeError.
+            tmr_remaining = [(i, p) for i, p in enumerate(state.slot_prices_tomorrow)
+                             if p is not None]
             tmr_surplus_kw = _flex_pv_surplus_kw(
                 [i for i, _ in tmr_remaining], minutes_per_slot,
                 state.pv_hourly_kwh_tomorrow, state.consumption_hourly_kwh,
@@ -2981,8 +3152,11 @@ def _schedule_from_grid(
         (reserve_target / config.battery_capacity_kwh) * 100.0, 1,
     ) if config.battery_capacity_kwh > 0 else 0.0
     max_battery_kwh = (config.battery_charge_max_pct / 100.0) * config.battery_capacity_kwh
+    # What charging can reach: the grid never charges above Max SOC, so a
+    # reserve set above it is a shortfall no charge slot can close.
+    charge_target = _charge_target_kwh(config, reserve_target)
 
-    battery_shortfall = max(0.0, reserve_target - current_kwh)
+    battery_shortfall = max(0.0, charge_target - current_kwh)
     snapshot_deficit = max(0.0, battery_shortfall - net_pv)
 
     # Predictive: simulate SOC trajectory to catch future shortfalls
@@ -2999,7 +3173,7 @@ def _schedule_from_grid(
         config.battery_capacity_kwh,
         consumption_hourly_kwh=state.consumption_hourly_kwh,
     )
-    predictive_deficit = max(0.0, reserve_target - min_projected)
+    predictive_deficit = max(0.0, charge_target - min_projected)
 
     # When solar will fill the battery to (near) capacity, grid charging
     # cannot add more useful energy — the battery will be full regardless.
@@ -3068,7 +3242,9 @@ def _schedule_from_grid(
                 selected.append((idx, price))
                 selected_indices.add(idx)
 
-    if not selected and not config.discharge_to_make_room_for_negative_price:
+    def _nothing_to_do() -> ScheduleResult:
+        """No charge today: say why (also used when the make-room flag
+        kept this function going and found no discharge either)."""
         result.status = "no_action_needed"
         if max_projected >= max_battery_kwh * 0.95:
             solar_pct = (
@@ -3134,6 +3310,9 @@ def _schedule_from_grid(
             result.schedule_reason = "Battery reserve is met — no charging needed"
         return result
 
+    if not selected and not config.discharge_to_make_room_for_negative_price:
+        return _nothing_to_do()
+
     # Per-slot SOC validation: ensure charge doesn't push SOC above capacity
     charge_set = {s[0] for s in selected}
     validated_charge, _ = _validate_schedule_soc(
@@ -3154,7 +3333,11 @@ def _schedule_from_grid(
     # deficit is actually covered (see _fill_charge_to_deficit).  Skipped for
     # charge_to_full_on_negative_price, whose negative-slot handling and
     # PV-curtailment trade-off are intentionally outside the deficit model.
-    if not config.charge_to_full_on_negative_price:
+    # No selection, no re-shop: with nothing selected there is no price the
+    # selector committed to, so no ceiling — and the make-room flag (which
+    # keeps this function going for its discharges) would then buy the whole
+    # deficit today at any price, against the selector's choice of tomorrow.
+    if not config.charge_to_full_on_negative_price and selected:
         # Bound the re-shop by the SAME PV-aware headroom the selector uses
         # (max_battery − current − net_pv_surplus).  This is the cost
         # discriminator: when PV surplus will fill the battery (net_pv > 0),
@@ -3197,9 +3380,7 @@ def _schedule_from_grid(
         )
 
     if not selected and not discharge_for_headroom:
-        result.status = "no_action_needed"
-        result.schedule_reason = "Battery reserve is met — no charging needed"
-        return result
+        return _nothing_to_do()
 
     result.scheduled_slots = {s[0]: "charge" for s in selected}
     for idx in discharge_for_headroom:
@@ -3373,7 +3554,10 @@ def _schedule_both(
     result.reserve_target_pct = round(
         (reserve_target / config.battery_capacity_kwh) * 100.0, 1,
     ) if config.battery_capacity_kwh > 0 else 0.0
-    battery_shortfall = max(0.0, reserve_target - current_kwh)
+    # Charging stops at Max SOC (see _charge_target_kwh); selling below keeps
+    # the reserve as the user set it.
+    charge_target = _charge_target_kwh(config, reserve_target)
+    battery_shortfall = max(0.0, charge_target - current_kwh)
     snapshot_deficit = max(0.0, battery_shortfall - net_pv)
 
     # Predictive: simulate SOC trajectory for both charge and sell decisions
@@ -3390,7 +3574,7 @@ def _schedule_both(
         config.battery_capacity_kwh,
         consumption_hourly_kwh=state.consumption_hourly_kwh,
     )
-    predictive_deficit = max(0.0, reserve_target - min_projected)
+    predictive_deficit = max(0.0, charge_target - min_projected)
 
     # When solar will fill the battery to (near) capacity, grid charging
     # cannot add more useful energy — the battery will be full regardless.
@@ -3809,7 +3993,8 @@ def calculate_available_info(
     if effective_mode == "from_grid":
         reserve_kwh = calculate_self_consumption_reserve(
             config.consumption_est_kwh, state.pv_hourly_kwh)
-        reserve_target = _compute_reserve_target(config, reserve_kwh)
+        reserve_target = _charge_target_kwh(
+            config, _compute_reserve_target(config, reserve_kwh))
         shortfall = max(0.0, reserve_target - current_kwh)
         energy_deficit = max(0.0, shortfall - net_pv)
 

@@ -38,6 +38,7 @@ overlays are still computed by the existing ``ems.py`` machinery.
 
 from __future__ import annotations
 
+import errno
 import logging
 from typing import Any
 
@@ -75,6 +76,9 @@ _MILP_SOLVERS_TRIED: list[str] = []   # probe results from the last _pick_solver
 # one (HiGHS, which runs in-process) is tried — it used to switch MILP off for
 # the whole session even with a working solver installed.
 _BROKEN_SOLVERS: dict[str, str] = {}
+# What "the program will not start" looks like: not there (also a missing
+# loader), not executable, or built for another machine.
+_WILL_NOT_START_ERRNOS = (errno.ENOENT, errno.EACCES, errno.ENOEXEC)
 
 
 def milp_status() -> dict[str, Any]:
@@ -284,6 +288,9 @@ def _solve(
     eff = config.efficiency
     soc_max = (config.battery_charge_max_pct / 100.0) * cap
     soc_min = (config.battery_discharge_min_pct / 100.0) * cap
+    # Max SOC set below Min SOC (the two settings allow it): the battery
+    # cannot satisfy both, and the model would have no solution.  Min SOC wins.
+    soc_max = max(soc_max, soc_min)
     safe_kwh = config.safe_power_kw * slot_hours  # full-power slot energy
 
     if cap <= 0 or safe_kwh <= 0 or not remaining:
@@ -375,10 +382,20 @@ def _solve(
     # there with the house on the grid until the plan buys the gap back, in
     # the cheapest slots (the soft reserve below pulls it up).
     soc_lo = max(0.0, min(soc_min, current_kwh))
+    # A battery ABOVE Max SOC (the sun charges past the grid-charge ceiling)
+    # keeps what it holds - it used to be cut to Max SOC in the first slot,
+    # the energy thrown away.  The ceiling starts where the battery is and
+    # comes down as the house uses the energy, to Max SOC; until it is there
+    # nothing is bought.  (Constants, so no extra binaries.)
+    ceiling = max(soc_max, current_kwh)
+    soc_hi = ceiling
     c, d, spill, soc, imp, z, zk = {}, {}, {}, {}, {}, {}, {}
     for k, h in enumerate(horizon):
         price = h["price"]
         charge_ub = h["charge_cap"] if allow_charge else 0.0
+        if ceiling > soc_max + 1e-6:
+            charge_ub = 0.0  # still above Max SOC: no grid charge
+        ceiling = max(soc_max, ceiling + min(0.0, h["net"]))
         if delta > 0 and price > most_exp - delta:
             charge_ub = 0.0  # too expensive to be a profitable buy
         discharge_ub = h["discharge_cap"] if allow_discharge else 0.0
@@ -389,8 +406,11 @@ def _solve(
 
         c[k] = pulp.LpVariable(f"c_{k}", lowBound=0, upBound=charge_ub)
         d[k] = pulp.LpVariable(f"d_{k}", lowBound=0, upBound=discharge_ub)
-        spill[k] = pulp.LpVariable(f"spill_{k}", lowBound=0)
-        soc[k] = pulp.LpVariable(f"soc_{k}", lowBound=soc_lo, upBound=max(soc_max, soc_lo))
+        # Only solar the house does not use can go unused.  Unbounded, the
+        # solver could buy grid energy and throw it away - at a negative price
+        # that paid, so a full battery came out as "charge".
+        spill[k] = pulp.LpVariable(f"spill_{k}", lowBound=0, upBound=max(0.0, h["net"]))
+        soc[k] = pulp.LpVariable(f"soc_{k}", lowBound=soc_lo, upBound=ceiling)
         drain = max(0.0, -h["net"])        # what the house draws beyond PV
         imp[k] = pulp.LpVariable(f"imp_{k}", lowBound=0, upBound=drain)
         # One binary per HOUR (the four quarters of an hour share it): the
@@ -403,7 +423,7 @@ def _solve(
 
     # SOC dynamics.  soc[k] is the level at the *end* of slot k.
     prev = current_kwh
-    span = max(soc_max, soc_lo) - soc_lo
+    span = soc_hi - soc_lo
     for k in range(K):
         prob += soc[k] == prev + horizon[k]["net"] + eff * c[k] - d[k] - spill[k] + imp[k]
         drain = max(0.0, -horizon[k]["net"])
@@ -535,8 +555,27 @@ def _solve(
             )
         try:
             prob.solve(solver)
+            if (pulp.LpStatus[prob.status] == "Infeasible"
+                    and _MILP_SOLVER_NAME in ("PULP_CBC_CMD", "COIN_CMD")):
+                # The model always has a solution (do nothing, the house on
+                # the grid at the floor), so "Infeasible" is the solver's own
+                # mistake: CBC 2.10's preprocessing makes it on about 1 input
+                # in 1,000.  Once more without that step.
+                prob.solve(getattr(pulp, _MILP_SOLVER_NAME)(
+                    msg=0, timeLimit=_SOLVE_TIME_LIMIT, options=["preprocess off"]))
+                _LOGGER.debug("MILP: %s called the model infeasible; without "
+                              "preprocessing: %s", _MILP_SOLVER_NAME,
+                              pulp.LpStatus[prob.status])
             break
-        except (FileNotFoundError, PermissionError, OSError) as err:
+        except OSError as err:
+            # Only a program that is missing or cannot be executed is a broken
+            # solver.  Any other OSError (out of memory starting it, a full
+            # temp directory) is one failed solve: greedy for this run, the
+            # solver stays in use.  One such error used to switch MILP off
+            # until Home Assistant restarted.
+            if not (isinstance(err, (FileNotFoundError, PermissionError))
+                    or err.errno in _WILL_NOT_START_ERRNOS):
+                raise
             # Its program would not start (see _BROKEN_SOLVERS): skip it and
             # try the next one.  Each failure removes a candidate, so this ends.
             _BROKEN_SOLVERS[_MILP_SOLVER_NAME] = f"{type(err).__name__}: {err}"
@@ -635,21 +674,19 @@ def _solve(
     # first cap would let cheap tomorrow slots starve today).  Cheapest-first +
     # the headroom cap means the dearest slot is reached only when the cheaper
     # ones (plus PV) genuinely can't fill the battery.
-    for day, sched in (("today", today_scheduled),
-                       ("tomorrow", tomorrow_scheduled)):
-        cands = sorted(
-            ((h, cv) for (k, h, cv) in charge_candidates if h["day"] == day),
-            key=lambda x: (x[0]["price"], -x[1]),
-        )
-        # Target = the effective energy the LP actually allocated to this day.
-        # Because the terminal reward is capped at the reserve, that allocation
-        # is the cost-correct amount (fill to the reserve, not toward 100% just
-        # to bank cheap leftover).  Cap TODAY additionally by the battery's
-        # physical charge headroom so a non-slot-multiple LP allocation can't
-        # pull in one slot too many.
-        target = eff * sum(cv for _, cv in cands)
-        if day == "today":
-            target = min(target, charge_target_kwh)
+    #
+    # One headroom PER BATTERY CYCLE.  The cap above is the room the battery
+    # has now.  A day on which the solver charges, lets the house empty the
+    # battery, and charges again (a cheap night AND a cheaper midday with a
+    # dear morning between them) holds more than one battery of charge: with
+    # the one cap, cheapest-first over the whole day kept the midday window
+    # and dropped the night, and since a battery at its floor has the same
+    # room at every re-plan, the night was never charged.  So when the
+    # solver's charge today exceeds the cap, today is cut where the solver's
+    # own battery level is down at Min SOC, and each stretch gets the same
+    # rule with the room the battery has at its start.  A day that never
+    # empties in between is one stretch: exactly the rule above.
+    def _take_cheapest(cands, target, sched):
         accum = 0.0
         for h, cv in cands:
             if accum >= target - 0.01:
@@ -657,13 +694,50 @@ def _solve(
             accum += (h["charge_cap"] or safe_kwh) * eff
             sched[h["slot"]] = "charge"
 
+    for day, sched in (("today", today_scheduled),
+                       ("tomorrow", tomorrow_scheduled)):
+        day_cands = sorted(
+            ((k, h, cv) for (k, h, cv) in charge_candidates if h["day"] == day),
+            key=lambda x: (x[1]["price"], -x[2]),
+        )
+        cands = [(h, cv) for _, h, cv in day_cands]
+        # Target = the effective energy the LP actually allocated to this day.
+        # Because the terminal reward is capped at the reserve, that allocation
+        # is the cost-correct amount (fill to the reserve, not toward 100% just
+        # to bank cheap leftover).  Cap TODAY additionally by the battery's
+        # physical charge headroom so a non-slot-multiple LP allocation can't
+        # pull in one slot too many.
+        target = eff * sum(cv for _, cv in cands)
+        if day == "today" and target > charge_target_kwh + 0.01:
+            cycle = 0
+            cycle_of: dict[int, int] = {}
+            room = {0: charge_target_kwh}
+            for k, h in enumerate(horizon):
+                if h["day"] != "today":
+                    break
+                cycle_of[k] = cycle
+                level = pulp.value(soc[k]) or 0.0
+                if level <= soc_min + 0.01:     # empty: what follows is a new cycle
+                    cycle += 1
+                    room[cycle] = max(0.0, soc_max - level) / max(eff, 0.5)
+            for n_cycle in sorted({cycle_of[k] for k, _, _ in day_cands}):
+                part = [(h, cv) for k, h, cv in day_cands if cycle_of[k] == n_cycle]
+                _take_cheapest(
+                    part, min(eff * sum(cv for _, cv in part), room[n_cycle]), sched)
+            continue
+        if day == "today":
+            target = min(target, charge_target_kwh)
+        _take_cheapest(cands, target, sched)
+
     # charge_to_full_on_negative_price: the user has explicitly opted to grab
     # EVERY negative-price slot for the revenue (you're paid to charge),
     # accepting that some PV may be curtailed.  The LP only charges negatives
     # up to the SOC-max bound (it can't model charging a battery past full), so
     # on its own it stops once full and may take fewer than all of them.  Mirror
     # greedy's explicit behaviour: force every remaining p<0 slot to charge.
-    if getattr(config, "charge_to_full_on_negative_price", False):
+    # Only where the mode charges at all: in to_grid (sell only) the flag
+    # books nothing, as in greedy.
+    if allow_charge and getattr(config, "charge_to_full_on_negative_price", False):
         for k, h in enumerate(horizon):
             if h["price"] < 0:
                 sched = (today_scheduled if h["day"] == "today"
