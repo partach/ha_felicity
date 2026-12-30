@@ -269,6 +269,9 @@ def test_the_config_flow_loads_without_pyserial():
     with patch.dict(sys.modules, {"serial": None, "serial.tools": None,
                                   "serial.tools.list_ports": None}):
         assert CF._list_serial_ports() == []
+    # Home Assistant ships pyserial itself; hassfest rejects a manifest that
+    # lists it (the red Validate check of PR #256).
+    assert "pyserial" not in (_PKG / "manifest.json").read_text()
 
 
 def test_the_port_list_comes_from_pyserial_when_it_is_there():

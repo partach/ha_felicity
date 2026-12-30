@@ -2,6 +2,8 @@
 
 ### [Unreleased]
 
+### [1.4.1] - 2026-12-30
+
 - **"Discharge to make room for negative prices" could make the EMS buy at
   today's dearest prices.** With the option on and no charge planned for
   today, a later step bought today's whole shortfall without its price
@@ -73,9 +75,8 @@
   address and slave id (or serial port and slave id) was a second control
   loop writing the same Rule 1. Several inverters behind one gateway, each
   with its own slave id, still work.
-- **Setup over TCP no longer needs pyserial**, and pyserial is now a declared
-  requirement for serial connections (it was only present because another
-  package happened to install it).
+- **Setup over TCP no longer needs pyserial.** It is loaded only when the list
+  of serial ports is built.
 - **A time or date setting the inverter holds no valid value for** (24:00, an
   empty register) made its entity fail on every poll, and the entities after
   it stopped updating. It now shows as unknown, and choosing a value in Home
