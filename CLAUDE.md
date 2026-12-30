@@ -4042,9 +4042,11 @@ battery to N %" appears as the reason with no PV at all; string-keyed
   the step's try (inside it, `AbortFlow` would be caught as "unknown").
 - **pyserial**: imported lazily (`config_flow._list_serial_ports`) — the
   module-level import made the TCP setup, the reconfigure step and the
-  options flow fail to load without it — and declared in the manifest
-  (pymodbus does not pull it in; `AsyncModbusSerialClient` raises without
-  it).  HA's developer blog (April 2026) asks integrations to move from
+  options flow fail to load without it.  ⚠️ **Never list it in the
+  manifest**: it is a dependency of Home Assistant itself, and hassfest
+  rejects a custom integration that lists one.  The audit commit did, so the
+  Validate check of PR #256 was red and stayed unseen after the merge (merge
+  commits on main skip CI); removed for 1.4.1.  HA's developer blog (April 2026) asks integrations to move from
   pyserial to serialx; only pyserial-asyncio is blocked from 2026.7.
 - `await client.close()` in the two connection tests (`close()` is
   synchronous in pymodbus 3.x → a TypeError swallowed at debug on every
