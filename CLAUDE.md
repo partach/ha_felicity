@@ -232,7 +232,7 @@ this rule exists to prevent — don't.
 
 ### Before Concluding Any Work
 
-- Run `python -m pytest tests/` (must stay green; currently **1281**: 1278 pass + 3 documented skips; ~2.5 min serial, most of it the replays; `-n auto` ~40 s; 13 of them run the cards in Node and skip without it) — the whole
+- Run `python -m pytest tests/` (must stay green; currently **1282**: 1279 pass + 3 documented skips; ~2.5 min serial, most of it the replays; `-n auto` ~40 s; 14 of them run the cards in Node and skip without it) — the whole
   directory, not just `test_ems.py`.  A broken harness once stopped
   `test_coordinator.py` collecting entirely while the rest still said "passed";
   `tests/test_harness_integrity.py` now guards against that, but only if you run it.
@@ -1862,6 +1862,12 @@ against the model id).  ~~Recovery +1 kW per poll below 70 %~~ — replaced
 ### Display Elements
 - Battery indicator (10-segment, color-coded by SOC)
 - Price chart (canvas) — bars per slot, colored by action
+- **Price under the pointer** (Jan 2027, maintainer: the chart is "very small
+  and hard to read"): hovering, tapping or sliding shows the slot's time and
+  price in large text above the chart (`_showSlotPrice`, HTML over the canvas,
+  no redraw).  It and the override click use ONE slot lookup (`_slotAtPointer`),
+  so the price shown is that of the slot a click picks.  Not in the PV-only
+  preview (no prices).  A lifted finger leaves it for 3 s
 - **PV production overlay** (very light yellow solar hump) — drawn on top of
   the price bars but UNDER the SOC line, so the SOC visibly rises as the sun
   produces.  Per-slot PV from `sim_params.pv_hourly_kwh` (× pv_confidence),
@@ -4023,7 +4029,7 @@ battery to N %" appears as the reason with no PV at all; string-keyed
   next to the cards**: `async_install_frontend_resource` copies every `.js`
   of `frontend/`.  Checked in headless Chromium with all non-local requests
   blocked (both elements defined, no console errors, the EMS canvas painted).
-  `tests/test_cards_js.py` (13 of its 15 tests need Node and skip without it;
+  `tests/test_cards_js.py` (14 of its 16 tests need Node and skip without it;
   CI's runner has Node) and `tests/card_harness.mjs`.
 - **`monetary` only on prices** (`sensor.py`): the slot counts and kWh
   figures of the price-data sensors carried it, so the frontend formatted
@@ -4717,7 +4723,7 @@ in the solver (loads as decision variables, not just overlays).
 
 ## Testing
 
-Tests are in `tests/` (**1281 tests**: 1278 pass, 3 skip — the card-contract exemptions for the two monitor-only models; 1,379 of the former total were `test_planner.py`, removed with the exact planner). `test_ems.py` (355) imports `ems.py` directly — bypassing HA dependencies — and tests the pure scheduling functions. `test_coordinator.py` and `test_select.py` load their HA-dependent modules against the stubs in `tests/conftest.py`. Install with `pip install -r requirements-test.txt`; **Home Assistant is deliberately NOT a test dependency**.
+Tests are in `tests/` (**1282 tests**: 1279 pass, 3 skip — the card-contract exemptions for the two monitor-only models; 1,379 of the former total were `test_planner.py`, removed with the exact planner). `test_ems.py` (355) imports `ems.py` directly — bypassing HA dependencies — and tests the pure scheduling functions. `test_coordinator.py` and `test_select.py` load their HA-dependent modules against the stubs in `tests/conftest.py`. Install with `pip install -r requirements-test.txt`; **Home Assistant is deliberately NOT a test dependency**.
 
 ```bash
 # Run all tests
@@ -4867,7 +4873,7 @@ the free Actions minutes ran out).**  Both workflows (`ci.yml`,
   merges untested.  `manifest.json` is deliberately NOT ignored
   (`test_milp_solver_install` reads it; hassfest checks it).
 CI also caches pip, installs once, runs pytest with **`-n auto`**
-(pytest-xdist, in `requirements-test.txt`: same 1278 + 3, ~2.5 min → ~40 s on
+(pytest-xdist, in `requirements-test.txt`: same 1279 + 3, ~2.5 min → ~40 s on
 four cores), and has no setup-node step (the runner ships Node; there is no
 package.json).  A docs-only PR gets no CI run — if branch protection ever
 requires these checks, such a PR waits for them.

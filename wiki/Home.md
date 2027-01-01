@@ -15,6 +15,7 @@ Felicity inverter Home Assistant integration for easy setup and use of the devic
 - Dynamic power management — per-phase overcurrent protection that only steps in when a phase is over your limit
 - Negative price strategies — profit from negative electricity prices
 - Manual slot overrides — click slots in the EMS card to force a charge or sale
+- Price per slot — point at a bar in the EMS card's chart (or tap it) to read its time and price
 - Serial and TCP Modbus support (including RS485-to-Ethernet gateways)
 - Multiple hubs supported for multiple inverters
 - EMS dashboard card with interactive price chart, SOC trajectory, and live slider preview
