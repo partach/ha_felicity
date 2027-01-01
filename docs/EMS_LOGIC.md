@@ -1048,23 +1048,25 @@ Any mismatch produces a `rule1_window_warning` attribute on `schedule_status`, r
 
 ## 9. Safe Power Management
 
-Monitors grid current per phase and adjusts inverter power to prevent overcurrent. **The battery power limit goes first** (maintainer decision, Oct 2026) — it is what tells the inverter how hard to charge; flexible loads are only touched when that is not enough:
+Monitors grid current per phase and adjusts inverter power to prevent overcurrent. **While the battery charges, a car with current steps gives way first, then the battery, and loads are switched off last** (maintainer decision, 1 Jan 2027; until then the battery went first):
 
 | Priority | Action | Detail |
 |---|---|---|
-| **1st** | Battery power reduction | Above the limit, lower the rule-1 power limit **in one step** to the level that brings the current to 90 %: `ceil((current − 0.9 × limit) × 0.230 × phases)` kW off, never below 1 kW. Only while the battery is charging/discharging. |
-| **2nd** | EV charger current step-down | Only when the battery is at its 1 kW minimum (or idle) and the current is still above 95 %. One step per 10-second cycle. |
-| **3rd** | Binary load shedding | Turn off active flexible loads in shed-priority order — highest number sheds first (3 before 2 before 1). One load per cycle. |
+| **1st** | EV charger current step-down | Battery charging, a phase over the limit, and the car is on that phase (`flexible_load_1_phase`; unknown = the busiest): down in **one step** to the highest current step that brings its phase to 90 %, else its lowest step.  A second step within `EV_STEP_AGAIN_S` (120 s) goes straight to the lowest.  **Not during an EV Boost** — then the battery gives way first. |
+| **2nd** | Battery power reduction | What is still over after the car's step comes off the rule-1 power limit **in the same poll, in one step**: `ceil((expected current − 0.9 × limit) × 0.230 × phases)` kW, never below 1 kW.  Also when the car cannot help: no current steps, off, already at its lowest, on another phase, boost, or the battery is discharging. |
+| **3rd** | Loads off | Only with the battery at its 1 kW minimum (or idle) and a phase still above 95 %: a car above its lowest step is stepped down first (one step, then 30 s for it to follow), then active flexible loads **on that phase** are turned off in shed-priority order — highest number sheds first (3 before 2 before 1). One load per cycle. |
 
-**Maintainer rule (23 Oct 2026): the rule-1 power limit stays at the user's Power Level and is written only when a phase is over the limit; it returns to the Power Level as soon as that fits.**
+**Maintainer rule (23 Oct 2026): the rule-1 power limit stays at the user's Power Level and is written only when a phase is over the limit; it returns to the Power Level as soon as that fits.**  **While it does not fit, the battery gets the highest level that does (1 Jan 2027: home battery before the car).**
 
 | Grid Condition | Response |
 |---|---|
-| A phase > 100 % of max amperage, battery charging/discharging above 1 kW | Cut the battery in one step so the busiest phase lands at 90 % (`SAFE_POWER_TARGET`) |
+| A phase > 100 % of max amperage, battery charging/discharging above 1 kW | While charging: car down first, the battery cut in the same poll for what is left; otherwise the battery alone.  Target: the busiest phase at 90 % (`SAFE_POWER_TARGET`) |
 | A phase > 95 % of max amperage, battery at its 1 kW minimum (or idle) | Step the EV down / shed a load |
 | Below the Power Level, battery charging/discharging | Back to the Power Level in one write once the measured current plus the restored kW (`1000 / (230 × phases)` A per kW) stays ≤ 90 % — a shed load that fits returns first |
+| …and the Power Level does not fit | Up to the highest whole-kW level that keeps the busiest phase ≤ 90 %, sized on the **highest** current of the last `SAFE_POWER_ROOM_WINDOW_S` (120 s), so a load that cycles is not followed.  That series restarts after a cut, a raise, or a flexible load stepped down / shed (each + 30 s) |
+| Within 30 s of a raise (battery limit, a load switched on, EV current up) | No further raise of either, and no shed load back (the EV current also waits while the battery still has room to take) — the current read does not show the raise yet.  A cut is still made at once |
 | Battery idle (EMS on) | **Nothing written** — the limit does nothing in idle; the next charge/discharge transition writes the Power Level.  (The TREX-25/50/IVGM idle transition's deliberate `econ_rule_1_power = 0` stays.)  Loads may still be shed above 95 %. |
-| Within 30 s of a cut | Nothing — the inverter is still ramping down, so the current read is from before (`SAFE_POWER_SETTLE_S`) |
+| Within 30 s of a cut or an EV step-down | Nothing — the inverter is still ramping down, so the current read is from before (`SAFE_POWER_SETTLE_S`) |
 | Anything else | Nothing written |
 
 With `grid_mode = off` and `safe_power_management = on` the EMS state is always idle while the inverter's own rules may be charging, so there the battery is treated as running: cut and return as above.
@@ -1073,9 +1075,9 @@ Before 23 Oct 2026 it cut from 80 % of the limit, aimed at 80 %, climbed back 1 
 
 **A shed load stays off.** A load switched off by safe power is held off for at least 5 minutes, and after that it is switched back on only when the grid current on **its phase** plus the load's own current (`rated kW / (voltage × phases)`) stays under 95 % of the limit — its phase is *EV Charger Grid Phase* (`flexible_load_1_phase`, L1/L2/L3) for a one-phase load 1, and the **busiest** phase when that is `unknown` (the default), for a three-phase load, and for loads 2-3; otherwise it is re-checked every minute. The schedule cannot override the hold. (Before Oct 2026 the flex-load actuation, later in the same cycle, switched a shed load straight back on, so the shed never took effect and the battery reduction it replaced never happened: 18 A limit, 23–28 A measured.)
 
-Recovery runs in reverse: a shed load that fits comes back first, and only then does the battery limit return to the user's Power Level (one write, once the full level fits).  In a charge slot with the EV on a tight connection that means the battery gets its Power Level back and the EV waits until it fits.
+Recovery runs in reverse: a shed load that fits comes back first, and only then does the battery limit go up: to the user's Power Level when it fits, else to the highest level that does.  In a charge slot with the EV on a tight connection that means the battery gets its Power Level back and the EV waits until it fits.
 
-**Why one step.** A battery kW is spread over the inverter's phases, so cutting 1 kW lowers each phase by `1000 / (230 × phases)` A (4.3 A on a 1-phase model, 1.45 A on a 3-phase one; phases per model in `const.INVERTER_PHASES`). Cutting exactly the excess in one write brings the current inside the limit on the next cycle; the old 2 kW-per-cycle staircase took ~40 s to come down from 8 kW, over the limit the whole time. The way back up is one write too, once the full Power Level fits (23 Oct 2026).
+**Why one step.** A battery kW is spread over the inverter's phases, so cutting 1 kW lowers each phase by `1000 / (230 × phases)` A (4.3 A on a 1-phase model, 1.45 A on a 3-phase one; phases per model in `const.INVERTER_PHASES`). Cutting exactly the excess in one write brings the current inside the limit on the next cycle; the old 2 kW-per-cycle staircase took ~40 s to come down from 8 kW, over the limit the whole time. The way back up is one write too (23 Oct 2026; to what fits since 1 Jan 2027).
 
 ---
 

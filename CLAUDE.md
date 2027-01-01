@@ -62,10 +62,19 @@ maintainer makes a new decision, add it here in the same commit.
   never comes").  Save Money / Battery Care never had the rule.
 
 **Inverter control**
-- **Safe power: battery power first, flexible loads second** (Oct 2026).
+- **Safe power: the car steps down first, then the battery is cut, loads are
+  switched off last** (1 Jan 2027; replaces "battery power first, flexible
+  loads second", Oct 2026).  Only a car with current steps, on the overloaded
+  phase, while the battery charges.  **During an EV Boost the battery gives
+  way first.**  At its lowest current (6 A) the car keeps charging and the
+  battery is cut only as far as needed; the car goes off only with the battery
+  at 1 kW and still no room (8x).
 - **Rule 1 power is written only when a phase is over `max_amperage_per_phase`;
   otherwise it stays at the user's Power Level** (23 Oct 2026); one-step cut;
-  nothing written while the battery is idle (24 Oct 2026).
+  nothing written while the battery is idle (24 Oct 2026).  **While the Power
+  Level does not fit, the battery gets the highest level that does** (1 Jan
+  2027, "the battery has precedence": the limit had stayed at 1 kW beside a car
+  at 6 A with L2 at 10 A — 8w).
 - **`grid_mode = off` writes nothing to the inverter** (8c).
 - **Anti-conflict guard: the 5-minute hold stays, but only where idle helps**
   (6 Nov 2026, issue #239, option A chosen over a setting): when going idle
@@ -223,7 +232,7 @@ this rule exists to prevent — don't.
 
 ### Before Concluding Any Work
 
-- Run `python -m pytest tests/` (must stay green; currently **1268**: 1265 pass + 3 documented skips; ~2.5 min serial, most of it the replays; `-n auto` ~40 s; 13 of them run the cards in Node and skip without it) — the whole
+- Run `python -m pytest tests/` (must stay green; currently **1281**: 1278 pass + 3 documented skips; ~2.5 min serial, most of it the replays; `-n auto` ~40 s; 13 of them run the cards in Node and skip without it) — the whole
   directory, not just `test_ems.py`.  A broken harness once stopped
   `test_coordinator.py` collecting entirely while the rest still said "passed";
   `tests/test_harness_integrity.py` now guards against that, but only if you run it.
@@ -1816,21 +1825,22 @@ goes back to the Power Level as soon as that level fits again** (Known Issues
 
 | Condition | Action |
 |---|---|
-| A phase > 100 % of max_amperage, battery charging/discharging above 1 kW | Cut battery power in ONE step so the busiest phase lands at `SAFE_POWER_TARGET` (90 %): `ceil((I − 0.9·Imax) × 0.230 × phases)` kW, min 1 kW |
+| A phase > 100 % of max_amperage, battery charging/discharging above 1 kW | While charging, step the EV down first (8x); cut battery power for the rest in the same poll, in ONE step, so the busiest phase lands at `SAFE_POWER_TARGET` (90 %): `ceil((I − 0.9·Imax) × 0.230 × phases)` kW, min 1 kW |
 | A phase > 95 % of max_amperage, battery at its 1 kW minimum (or idle) | Step EV current down / shed loads |
-| Below the Power Level, battery charging/discharging | Back to the Power Level in one write when `I + (level gap) × 1000/(230 × phases)` ≤ 90 %; a shed load that fits returns first |
+| Below the Power Level, battery charging/discharging | Back to the Power Level in one write when `I + (level gap) × 1000/(230 × phases)` ≤ 90 %; else up to the highest whole kW that fits, sized on the highest current of 120 s (8w); a shed load that fits returns first |
 | Battery idle (EMS on) | **Nothing written** — no sync, no restore; loads may still be shed above 95 %.  The next charge/discharge transition writes the Power Level (24 Oct 2026, 8n) |
 | Within `SAFE_POWER_SETTLE_S` (30 s) of a CUT | Nothing: the inverter is still ramping down, the reading is stale-high |
 | Anything else | Nothing written |
 
-**Order — battery power FIRST, flexible loads second (maintainer decision,
-Oct 2026).**  The rule-1 power limit is what tells the inverter how hard to
-charge, so it is always the first lever; loads are only touched once the
-battery is at its minimum and the current is still above 95 %.
+**Order — the car's current first, the battery second, loads off last
+(maintainer decision, 1 Jan 2027 — 8x; from Oct 2026 until then the battery
+went first).**  Not during an EV Boost, and only while the battery charges.
+Loads are switched off only once the battery is at its minimum and the
+current is still above 95 %.
 
 Also detects external changes (user adjusting via inverter app).
 
-With flexible loads configured, loads are stepped/shed only after the battery
+With flexible loads configured, loads are switched off only after the battery
 is at its minimum — see "Safe power priority chain" under Flexible Load Control
 and Known Issues 8h (the protection was defeated whenever a flexible load ran).
 
@@ -2064,11 +2074,13 @@ making all entities unavailable and taking the inverter out of eco mode.
 `_safe_power_shed_loads` has the same isolation.
 
 **Safe power priority chain** (in `_check_safe_power`) — **maintainer decision,
-Oct 2026: battery first**:
-1. Battery power reduction — one step, straight to the level the current needs
+1 Jan 2027: the car's current first** (8x):
+0. EV current step-down, one step to what its phase needs, while the battery
+   charges and no EV Boost runs (`_current_after_ev_gives_way`)
+1. Battery power reduction for the rest, same poll — one step, straight to the level the current needs
    (only when a phase is over the limit; back to the Power Level once it fits — 8n), while the battery is charging/discharging and above its 1 kW minimum
-2. EV charger current step-down (one step per tick) — only once (1) cannot help
-3. Binary load shed (3=least important, shed first; 1=most important, shed last)
+2. EV charger current step-down (boost, or battery idle), then 30 s to follow — only once (1) cannot help
+3. Load shed, only loads on the phase that is over (3=least important, shed first; 1=most important, shed last)
 
 Recovery runs in reverse: a shed load that fits (`current on its phase + its
 amps ≤ 95 %`, its phase from `flexible_load_1_phase`, else the busiest — 8i)
@@ -2145,7 +2157,7 @@ through `EMSConfig.ev_charge_strategy` → `_schedule_flexible_loads`.
   when loads configured): **folded by default** like Advanced settings
   (`_showLoads`, Dec 2026); the toggle line reads "Flexible loads", plus
   "· X kW now" while a load runs.  Opened: a note that loads are shed only
-  when lowering battery power is not enough (battery first — see "Safe
+  when lowering battery power is not enough (see "Safe
   power priority chain"), then one row per load showing on/off state (dim
   when off, cyan glow when on), the live power draw with a fill bar
   (`active_power_kw / max_power_kw`), the EV charger's active current
@@ -4071,6 +4083,55 @@ or evidence:**
   own pymodbus in the same interpreter, so a bound here can only break
   loading).
 
+### 8w. The battery stayed at 1 kW beside a charging car — FIXED (1 Jan 2027)
+
+Maintainer's install: car and battery charging together, the charger down at
+6 A, the battery at 1 kW, L2 at 10 A — and it stayed there.  Since 8n the limit
+only ever returned to the FULL Power Level (10 + 7 × 1.45 A > 16.2), nothing in
+between.  Now, when the Power Level does not fit, `_check_safe_power` raises to
+the highest whole kW that keeps the busiest phase ≤ 90 %.  Three things keep
+the see-saw of 8n away:
+- the raise is sized on the HIGHEST current of `SAFE_POWER_ROOM_WINDOW_S`
+  (120 s; `_highest_recent_current`), so a cycling load is not followed;
+- that series restarts after a cut, a raise and a load step-down / shed
+  (+30 s), whose first readings are still the old, high ones;
+- `_grid_draw_still_rising`: for 30 s after the battery limit or a load went
+  up, nothing else may take the room (battery, EV current raise, shed load's
+  return) — the reading does not show the raise yet.  A cut is still immediate.
+The return to the full Power Level stays immediate when it fits (23 Oct rule).
+
+The way DOWN is 8x.  Pinned by
+`test_the_battery_takes_the_room_left_beside_the_car`,
+`test_the_raised_battery_does_not_follow_a_cycling_load` (replay, mutation-
+checked; the harness gained `switched_lag_s`).
+
+### 8x. The car gives way before the battery (1 Jan 2027, maintainer decision)
+
+With the battery first (Oct 2026 - Jan 2027) a 16 A car beside an 8 kW charge
+on 18 A ended at 13 A for the car and **1 kW** for the battery.  Maintainer:
+"car steps down first … well it depends" — asked what on: an **EV Boost** (the
+battery gives way first), and at 6 A the **battery is cut, the car stays on**.
+- `_current_after_ev_gives_way`: on the cut (> 100 %), while charging and no
+  boost, `_step_ev_down` lowers the car in one step to what its phase needs;
+  the battery is cut in the SAME poll for what is still expected to be over,
+  so protection is not slower than before.  The other phases count as they
+  are.  The same case now: 6 A and 5 kW.
+- **30 s wait after a step** (`_ev_stepped_down_ts`), for the battery cut and for
+  shedding: it used to step every poll on a reading from before the last step —
+  16 → 6 A in 20 s, and a charger slower than ~25 s was switched off.
+- **A second step within `EV_STEP_AGAIN_S` (120 s) goes to the lowest**: the
+  first reading of a charge is too low (the battery ramps), and a car that
+  does not follow must not cost 30 s over the limit per small step.
+- **Back up: battery first** — `_battery_waiting_for_room` keeps the EV's
+  per-slot raise waiting while the battery has room to take; the raise is
+  looked at again each poll until then.
+- Shedding only touches loads on a phase that is over (`flexible_load_1_phase`;
+  unknown = the busiest): switching off a car on L2 does nothing for L1.
+Chargers without current steps and loads 2-3 cannot slow down: battery first
+for those, unchanged.  The EV raise is still all-or-nothing (its planned
+current or none).  Pinned by the replays next to
+`test_the_car_steps_down_before_the_battery_is_cut` (mutation-checked).
+
 ### 9. `working_mode` (4353) is a STATUS register, not a settable mode — FIXED
 TREX-5/10 register 4353 ("Working Mode": Power On / Standby / Bypass /
 Off-grid / Fault / Line / PV Charge) is the inverter's **running-status
@@ -4656,7 +4717,7 @@ in the solver (loads as decision variables, not just overlays).
 
 ## Testing
 
-Tests are in `tests/` (**1268 tests**: 1265 pass, 3 skip — the card-contract exemptions for the two monitor-only models; 1,379 of the former total were `test_planner.py`, removed with the exact planner). `test_ems.py` (355) imports `ems.py` directly — bypassing HA dependencies — and tests the pure scheduling functions. `test_coordinator.py` and `test_select.py` load their HA-dependent modules against the stubs in `tests/conftest.py`. Install with `pip install -r requirements-test.txt`; **Home Assistant is deliberately NOT a test dependency**.
+Tests are in `tests/` (**1281 tests**: 1278 pass, 3 skip — the card-contract exemptions for the two monitor-only models; 1,379 of the former total were `test_planner.py`, removed with the exact planner). `test_ems.py` (355) imports `ems.py` directly — bypassing HA dependencies — and tests the pure scheduling functions. `test_coordinator.py` and `test_select.py` load their HA-dependent modules against the stubs in `tests/conftest.py`. Install with `pip install -r requirements-test.txt`; **Home Assistant is deliberately NOT a test dependency**.
 
 ```bash
 # Run all tests
@@ -4806,7 +4867,7 @@ the free Actions minutes ran out).**  Both workflows (`ci.yml`,
   merges untested.  `manifest.json` is deliberately NOT ignored
   (`test_milp_solver_install` reads it; hassfest checks it).
 CI also caches pip, installs once, runs pytest with **`-n auto`**
-(pytest-xdist, in `requirements-test.txt`: same 1265 + 3, ~2.5 min → ~40 s on
+(pytest-xdist, in `requirements-test.txt`: same 1278 + 3, ~2.5 min → ~40 s on
 four cores), and has no setup-node step (the runner ships Node; there is no
 package.json).  A docs-only PR gets no CI run — if branch protection ever
 requires these checks, such a PR waits for them.

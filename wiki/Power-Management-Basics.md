@@ -15,15 +15,16 @@ The HA_Felicity integration includes power management ("Safe Power") to prevent 
 
 ## The Rule
 
-**The Rule 1 power stays at your Power Level. It is written only when a phase is over Max Amperage Per Phase, and goes back to the Power Level as soon as that fits again.**
+**The Rule 1 power stays at your Power Level. It is written only when a phase is over Max Amperage Per Phase, and goes back to the Power Level as soon as that fits again. While it does not fit, the battery gets the highest power that does.**
 
 | Grid Condition | Response |
 |---|---|
-| **A phase over the limit**, battery charging/discharging above 1 kW | Cut the battery power **in one step** so the busiest phase lands at 90 % of the limit |
+| **A phase over the limit**, battery charging/discharging above 1 kW | An EV charger with current steps goes down first (while the battery charges, not during EV Boost); what is still over is cut from the battery **in the same step**, so the busiest phase lands at 90 % of the limit |
 | **A phase over 95 %**, battery already at its 1 kW minimum (or idle) | Step the EV charger current down, or switch off a flexible load |
 | Battery below the Power Level and **the full Power Level fits again** (busiest phase + the restored power stays ≤ 90 %) | Back to the Power Level in one write |
+| Battery below the Power Level and only **part of it fits** | Up to the highest whole kW that keeps the busiest phase ≤ 90 %, based on the highest current of the last 2 minutes |
 | Battery idle | **Nothing written** — the limit has no effect while idle. The next charge or discharge starts at your Power Level. |
-| Within **30 s of a cut** | Nothing — the inverter is still ramping down, so the current it reports is from before the cut |
+| Within **30 s of a cut** or an EV step-down | Nothing — the inverter is still ramping down, so the current it reports is from before the cut |
 | Anything else | Nothing is written |
 
 ### How big is a cut?
@@ -36,17 +37,17 @@ Example: 18 A limit, three-phase inverter, battery charging at 8 kW, L1 reads 21
 
 The inverter ramps to a new limit. The next reading still shows the old, higher power — acting on it cut a second time (8 → 3 → 1 kW where 3 kW was enough), and then the low readings raised it again: a see-saw of hundreds of writes a day. Since October 2026 one cut is made and given time to take effect.
 
-## Priority Chain — battery first
+## Priority Chain — the car gives way first
 
 | Priority | Action | Detail |
 |---|---|---|
-| **1st** | Battery power reduction | Lower the Rule 1 power in one step (above). |
-| **2nd** | EV charger current step-down | Only when the battery is at its 1 kW minimum (or idle) and a phase is still over 95 %. One current step per poll (e.g. 16A → 13A). |
-| **3rd** | Binary load shedding | Switch off a flexible load — highest shed-priority number first (3 before 2 before 1). One load per poll. |
+| **1st** | EV charger current step-down | While the battery charges: the car on the overloaded phase goes down in one step to the current that is needed, at most to its lowest step (e.g. 16A → 6A). Skipped during an EV Boost. |
+| **2nd** | Battery power reduction | What is still over comes off the Rule 1 power at the same moment, in one step (above). |
+| **3rd** | Loads off | Only when the battery is at 1 kW (or idle), the car at its lowest current and a phase is still over 95 %. Highest shed-priority number first (3 before 2 before 1). One load per poll. |
 
 ### Why this order?
 
-The Rule 1 power is the inverter's own lever and tells it exactly how hard to charge from the grid; your loads are yours. So the battery gives way first.
+The home battery comes first, the car after. So the car slows down before the battery is cut, and it is switched off only when nothing else is left. Chargers without current steps and other loads cannot slow down: for those the battery is cut first.
 
 ### A shed load stays off for a while
 
@@ -54,13 +55,13 @@ A load switched off by Safe Power is **held off for at least 5 minutes**. After 
 
 ### Recovery
 
-Recovery runs in reverse: a shed load that fits comes back first, then the battery returns to its Power Level once that fits.
+Recovery runs in reverse: a shed load that fits comes back first, then the battery returns to its Power Level once that fits — or to the highest power that fits.
 
-**Consequence on a tight connection**: during a charge slot with the EV charging, the battery is cut first, then the EV is shed; the battery then returns to its Power Level, and the EV waits until there is room for it (typically when the charge ends).
+**Consequence on a tight connection**: during a charge slot with the EV charging, the EV is stepped down first and the battery is cut for what is still over. The battery then takes the room that is left — its full Power Level if the EV is off — and the EV waits for more until there is room for it (typically when the charge ends).
 
 ### EV Boost Protection
 
-During an active EV Boost (one-press +1h override), Safe Power can still step down the EV charger current to protect the grid, but it will **never switch the charger off**. You explicitly asked for urgent charging.
+During an active EV Boost (one-press +1h override) the battery gives way first. With the battery at 1 kW, Safe Power can still step down the EV charger current to protect the grid, but it will **never switch the charger off**. You explicitly asked for urgent charging.
 
 ## Power Scaling Logic
 
@@ -75,7 +76,8 @@ Within 30 s of a cut? ──yes──▶ wait (reading is stale)
   │ no
   ▼
 A phase over the limit and battery above 1 kW?
-  │ yes ──▶ cut battery in one step to 90 % of the limit
+  │ yes ──▶ step the EV down (battery charging, no EV Boost),
+  │         cut the battery for what is left, to 90 % of the limit
   │ no
   ▼
 A phase over 95 % and battery at 1 kW?
@@ -84,7 +86,8 @@ A phase over 95 % and battery at 1 kW?
   ▼
 Battery below Power Level?
   │ yes ──▶ a shed load that fits returns first;
-  │         otherwise back to Power Level if it fits
+  │         otherwise back to Power Level if it fits,
+  │         else up to the highest power that fits
   │ no
   ▼
 Nothing written
@@ -92,7 +95,7 @@ Nothing written
 
 ## Example Scenario
 
-**Setup**: 18A max per phase, 8 kW Power Level, three-phase inverter (1 kW of battery ≈ 1.45 A per phase), EV charger (one-phase, 16 A) on L2 as load 1 with *EV Charger Grid Phase* = L2, house load ~0.8 A on L2.
+**Setup**: 18A max per phase, 8 kW Power Level, three-phase inverter (1 kW of battery ≈ 1.45 A per phase), EV charger (one-phase, 16 A, **no current steps**) on L2 as load 1 with *EV Charger Grid Phase* = L2, house load ~0.8 A on L2.
 
 | Moment | L2 | Action |
 |---|---|---|

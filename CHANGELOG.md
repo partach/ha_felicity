@@ -2,6 +2,20 @@
 
 ### [Unreleased]
 
+- **The battery no longer stays at 1 kW while the car charges.** After Safe
+  Power had cut the battery, its power went back only when your full Power
+  Level fitted. With a car on the same phase it never did, so the battery
+  stayed at the minimum with most of the phase unused. It now gets the highest
+  power that keeps every phase under 90 % of your limit, sized on the highest
+  current of the last two minutes.
+- **The car gives way before the home battery.** When a phase goes over its
+  limit while both charge, an EV charger with current steps now goes down
+  first, in one step to the current that is needed; only what is still over is
+  taken off the battery. During an EV Boost the battery gives way first, as
+  before.
+- **A charger that reacts slowly is no longer switched off.** Safe Power
+  lowered it every poll without waiting for the previous step to take effect.
+
 ### [1.4.1] - 2026-12-30
 
 - **"Discharge to make room for negative prices" could make the EMS buy at

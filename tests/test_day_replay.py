@@ -694,6 +694,165 @@ async def test_battery_power_is_cut_before_any_load_is_shed():
     assert "charge" in r.inverter_actions(day(D, 12), day(D, 13))
 
 
+def _car_beside_the_battery(model=TREX_10, load_kw=lambda _t: 1.6, lag_s=20, **kw):
+    """8 kW charge + a stepped 16 A charger on L2 of an 18 A connection.  The
+    charger follows a new current ``lag_s`` late, the inverter 15 s — so the
+    first reading of a charge is too low and a second step follows it."""
+    options = {**AUTO, **EV_OPTIONS, "flexible_load_1_phase": "L2",
+               "flexible_load_1_current_entity": "number.phoenix_current",
+               "flexible_load_1_current_steps": "6,10,13,16", **kw.pop("options", {})}
+    r = _replay(model, options=options, capacity_kwh=60.0, soc=30.0, start=day(D, 11, 59),
+                prices_for=DUCK, load_kw=load_kw, switched_loads={EV: 3.7},
+                current_entities={EV: "number.phoenix_current"}, **kw)
+    r.switched_lag_s = lag_s
+    r.inverter.power_lag_s = 15
+    r.coordinator.set_slot_overrides({"today": {slot(12, m): "charge" for m in (0, 15, 30, 45)},
+                                      "tomorrow": {}})
+    return r
+
+
+def _kw(model, r, t0=None):
+    unit = 1000 if model == TREX_10 else 10
+    return [v // unit for _, v in r.writes_after("econ_rule_1_power", t0 or day(D, 11, 59))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [TREX_10, TREX_25])
+async def test_the_car_steps_down_before_the_battery_is_cut(model):
+    """Maintainer, 1 Jan 2027: the car gives way first.  29.9 A on L2 of 18: the
+    car goes to 6 A and the battery loses only the 3 kW still over, in the
+    same poll (it used to go to 1 kW, the car to 13 A)."""
+    r = _car_beside_the_battery(model)
+    await r.run_until(day(D, 12, 40), step_s=10)
+    _chart(r, f"car_steps_down_first_{model[:9]}")
+
+    assert _kw(model, r)[-1:] == [5] and 1 not in _kw(model, r), _kw(model, r)
+    steps = r.hass.number_history["number.phoenix_current"]
+    assert steps[0] == 16 and steps[-1] == 6 and len(steps) <= 3, steps
+    assert r.hass.switch_on[EV] is True
+    assert max(t.max_amps for t in r.ticks if t.at >= day(D, 12, 1)) <= 18.0
+
+
+@pytest.mark.asyncio
+async def test_the_car_steps_down_no_further_than_needed():
+    """30 A limit, 31.1 A on L2: the car alone can bring it back, so it goes to
+    10 A, not to its lowest step, and the battery keeps its Power Level."""
+    r = _car_beside_the_battery(options={"max_amperage_per_phase": 30,
+                                         "flexible_load_1_current_steps": "6,8,10,13,16"},
+                                load_kw=lambda _t: 2.4)
+    await r.run_until(day(D, 12, 40), step_s=10)
+
+    assert r.hass.number_history["number.phoenix_current"] == [16, 10]    # 31.1 A of 30
+    assert r.coordinator.safe_max_power == 8
+    assert max(t.max_amps for t in r.ticks if t.at >= day(D, 12)) <= 30.0
+
+
+@pytest.mark.asyncio
+async def test_during_an_ev_boost_the_battery_gives_way_first():
+    r = _car_beside_the_battery(options={"max_amperage_per_phase": 25})
+    r.coordinator._ev_boost_until_ts = r.clock.timestamp() + 7200
+    await r.run_until(day(D, 12, 40), step_s=10)
+
+    assert set(r.hass.number_history["number.phoenix_current"]) == {16}
+    assert r.coordinator.safe_max_power < 8                     # the battery paid
+    assert max(t.max_amps for t in r.ticks if t.at >= day(D, 12)) <= 25.0
+
+
+@pytest.mark.asyncio
+async def test_the_car_is_left_alone_when_another_phase_is_over():
+    """An oven puts L1 over the limit; the car is on L2 and cannot help."""
+    r = _car_beside_the_battery(options={"max_amperage_per_phase": 30},
+                                l1_load_kw=lambda t: 5.0)
+    await r.run_until(day(D, 12, 40), step_s=10)
+
+    assert r.hass.number_history["number.phoenix_current"] == [16]
+    assert r.coordinator.safe_max_power < 8
+    assert max(t.max_amps for t in r.ticks if t.at >= day(D, 12)) <= 30.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["L2", "unknown"])
+async def test_a_car_that_does_not_follow_is_not_counted_on(phase):
+    """The charger ignores its new current: the next look cuts the battery for
+    the whole excess instead of counting on the car again."""
+    r = _car_beside_the_battery(lag_s=7200, options={"max_amperage_per_phase": 25,
+                                                     "flexible_load_1_phase": phase})
+    await r.run_until(day(D, 12, 40), step_s=10)
+
+    settled = [t.max_amps for t in r.ticks if t.at >= day(D, 12, 1)]
+    assert max(settled) <= 25.0, max(settled)
+    assert r.hass.switch_on[EV] is True
+
+
+@pytest.mark.asyncio
+async def test_a_second_step_goes_straight_to_the_lowest_current():
+    """A car that does not follow, a few amps over the limit: not one small step
+    every 30 s with the phase over all the while, but two, then the battery."""
+    r = _car_beside_the_battery(lag_s=7200, load_kw=lambda _t: 1.85,
+                                options={"max_amperage_per_phase": 30,
+                                         "flexible_load_1_current_steps":
+                                             ",".join(map(str, range(6, 17)))})
+    await r.run_until(day(D, 12, 40), step_s=10)
+
+    steps = r.hass.number_history["number.phoenix_current"]
+    assert steps[0] == 16 and 6 < steps[1] < 16 and steps[2:] == [6], steps
+    assert max(t.max_amps for t in r.ticks if t.at >= day(D, 12, 1)) <= 30.0
+
+
+@pytest.mark.asyncio
+async def test_the_battery_goes_up_again_before_the_car():
+    """5.6 kW of house load goes a minute before a new slot, in which the car could
+    go back to 14 A.  The battery is still at 1 kW: it takes the room first."""
+    r = _car_beside_the_battery(options={"flexible_load_1_current_steps": "6,14"},
+                                load_kw=lambda t: 5.6 if t < day(D, 12, 14) else 0.0)
+    await r.run_until(day(D, 12, 40), step_s=10)
+
+    assert r.hass.number_history["number.phoenix_current"] == [14, 6]
+    assert _kw(TREX_10, r)[-2:] == [1, 7], _kw(TREX_10, r)
+
+
+@pytest.mark.asyncio
+async def test_a_slow_charger_is_not_switched_off_while_it_follows():
+    """The EV used to be stepped down every poll on a reading from before the
+    last step, and was switched off 20 s after it had been told to go lower."""
+    r = _car_beside_the_battery(lag_s=40)
+    await r.run_until(day(D, 12, 40), step_s=10)
+
+    assert r.hass.switch_on[EV] is True
+    assert r.hass.numbers["number.phoenix_current"] == 6
+    assert r.coordinator.safe_max_power == 5                    # and the battery recovered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [TREX_10, TREX_25])
+async def test_the_battery_takes_the_room_left_beside_the_car(model):
+    """Maintainer, 1 Jan 2027: car at 6 A, battery held at 1 kW, L2 at 10 A.
+    The limit only ever went back to the FULL Power Level, which did not fit.
+    Here 4 kW of house load goes at 12:10 and leaves exactly that."""
+    r = _car_beside_the_battery(model, load_kw=lambda t: 5.6 if t < day(D, 12, 10) else 1.6)
+    await r.run_until(day(D, 12, 40), step_s=10)
+    _chart(r, f"battery_takes_the_room_beside_the_car_{model[:9]}")
+
+    assert _kw(model, r)[-2:] == [1, 5], _kw(model, r)        # one raise, not a staircase
+    assert r.hass.numbers["number.phoenix_current"] == 6      # the car does not take it
+    assert r.hass.switch_on[EV] is True
+    later = [t.max_amps for t in r.ticks if t.at >= day(D, 12, 15)]
+    assert 14.0 < min(later) and max(later) <= 18.0 * 0.9, (min(later), max(later))
+
+
+@pytest.mark.asyncio
+async def test_the_raised_battery_does_not_follow_a_cycling_load():
+    """A 4.5 kW heater on for 30 s of every minute: the raise is sized on the
+    highest current of the last two minutes, so the limit is not cut and raised
+    again every cycle."""
+    r = _car_beside_the_battery(load_kw=lambda t: 1.6 + (4.5 if t.second < 30 else 0.0))
+    await r.run_until(day(D, 12, 40), step_s=10)
+
+    writes = r.writes_after("econ_rule_1_power", day(D, 12, 2))
+    assert len(writes) <= 1, writes
+    assert max(t.max_amps for t in r.ticks if t.at >= day(D, 12, 2)) <= 18.0
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", [TREX_10, TREX_25])
 async def test_battery_power_is_cut_in_one_step(model):
