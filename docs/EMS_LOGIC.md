@@ -942,7 +942,7 @@ Sustained-load detection is separate and deliberately slower: the coordinator on
 
 ### Slot Override Validation
 
-Users can manually override slot actions via the EMS card (click a slot to force charge/discharge). Overrides are the user's explicit intent and **outrank the EMS's own slots** (`ems.merge_slot_overrides`):
+Users can manually override slot actions via the EMS card (click a slot to force charge/discharge; hovering or touching it shows its time and price). Overrides are the user's explicit intent and **outrank the EMS's own slots** (`ems.merge_slot_overrides`):
 
 - Overrides the grid mode cannot execute are ignored (from_grid: charge only; to_grid: discharge only).
 - The merged schedule is validated against the battery bounds (`_validate_schedule_soc`). If an override would be rejected, the EMS gives up its own slots first — its dearest charge (or cheapest discharge) slot, one at a time — and re-validates.

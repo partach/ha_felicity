@@ -1794,35 +1794,78 @@ class FelicityEMSCard extends LitElement {
     canvas._clickHandlerAttached = true;
     canvas.style.cursor = "pointer";
     canvas.addEventListener("click", (e) => this._handleCanvasClick(e));
+    // Hover with a mouse, tap or slide with a finger: the slot's price.
+    const show = (e) => this._showSlotPrice(e);
+    canvas.addEventListener("pointermove", show);
+    canvas.addEventListener("pointerdown", show);
+    canvas.addEventListener("pointercancel", () => this._hideSlotPrice());
+    canvas.addEventListener("pointerleave", (e) => {
+      // A finger "leaves" as soon as it is lifted: keep the price readable.
+      if (e.pointerType === "mouse") this._hideSlotPrice();
+      else this._slotPriceTimer = setTimeout(() => this._hideSlotPrice(), 3000);
+    });
+  }
+
+  // The slot drawn under a pointer event (same layout as _drawSlotTimeline),
+  // or null outside the bars and where there is no price.
+  _slotAtPointer(e) {
+    const canvas = e.target;
+    const displayData = this._showingTomorrow
+      ? (this._tomorrowSlotData || [])
+      : (this._getAttr("schedule_status", "slot_schedule") || this._getRawPriceSlots("today") || []);
+    if (!displayData.length) return null;
+
+    const numSlots = displayData.length;
+    const marginLeft = 30;
+    const marginRight = 30;
+    const barW = Math.max(1, (canvas.offsetWidth - marginLeft - marginRight) / numSlots);
+    const slotIdx = Math.floor((e.clientX - canvas.getBoundingClientRect().left - marginLeft) / barW);
+    const slot = displayData[slotIdx];
+    if (slot == null || slot.price == null) return null;
+    return { slotIdx, slot, displayData, numSlots, barX: marginLeft + slotIdx * barW, barW };
+  }
+
+  _showSlotPrice(e) {
+    clearTimeout(this._slotPriceTimer);
+    const tip = this.shadowRoot?.querySelector(".slot-tip");
+    const marker = this.shadowRoot?.querySelector(".slot-marker");
+    if (!tip || !marker) return;
+    const at = this._slotAtPointer(e);
+    if (!at) { this._hideSlotPrice(); return; }
+
+    const time = (idx) => {
+      const min = Math.round((idx * 24 * 60) / at.numSlots) % (24 * 60);
+      return `${String(Math.floor(min / 60)).padStart(2, "0")}:${String(min % 60).padStart(2, "0")}`;
+    };
+    tip.querySelector(".slot-tip-time").textContent = `${time(at.slotIdx)} – ${time(at.slotIdx + 1)}`;
+    tip.querySelector(".slot-tip-price").textContent =
+      `${this._fmt(at.slot.price, 3)} ${this.config.currency || "\u20AC"}/kWh`;
+    tip.hidden = false;
+    marker.hidden = false;
+    marker.style.left = `${at.barX}px`;
+    marker.style.width = `${at.barW}px`;
+    // Centred on the slot, kept inside the chart's width.
+    const left = at.barX + at.barW / 2 - tip.offsetWidth / 2;
+    tip.style.left = `${Math.max(0, Math.min(left, e.target.offsetWidth - tip.offsetWidth))}px`;
+  }
+
+  _hideSlotPrice() {
+    clearTimeout(this._slotPriceTimer);
+    for (const sel of [".slot-tip", ".slot-marker"]) {
+      const el = this.shadowRoot?.querySelector(sel);
+      if (el) el.hidden = true;
+    }
   }
 
   _handleCanvasClick(e) {
-    const canvas = e.target;
-    const rect = canvas.getBoundingClientRect();
-    const clickX = e.clientX - rect.left;
-
     const gridMode = this._simOverrides.gridMode ?? this._getState("grid_mode") ?? "off";
     if (gridMode === "off") return;
     if (this._tomorrowPvOnly && this._showingTomorrow) return;
 
-    // Determine which slot was clicked using same layout as _drawSlotTimeline
     const day = this._showingTomorrow ? "tomorrow" : "today";
-    const displayData = this._showingTomorrow
-      ? (this._tomorrowSlotData || [])
-      : (this._getAttr("schedule_status", "slot_schedule") || this._getRawPriceSlots("today") || []);
-    if (!displayData.length) return;
-
-    const numSlots = displayData.length;
-    const w = canvas.offsetWidth;
-    const marginLeft = 30;
-    const marginRight = 30;
-    const barW = Math.max(1, (w - marginLeft - marginRight) / numSlots);
-
-    const slotIdx = Math.floor((clickX - marginLeft) / barW);
-    if (slotIdx < 0 || slotIdx >= numSlots) return;
-
-    const slot = displayData[slotIdx];
-    if (slot == null || slot.price == null) return;
+    const at = this._slotAtPointer(e);
+    if (!at) return;
+    const { slotIdx, slot, displayData } = at;
 
     const threshold = this._simResult?.threshold ?? this._getNumericState("price_threshold") ?? 0;
     const overrides = this._slotOverrides[day] || {};
@@ -2163,7 +2206,14 @@ class FelicityEMSCard extends LitElement {
                 </div>
               </div>
             </div>
-            <canvas id="slot-timeline"></canvas>
+            <div class="chart-wrap">
+              <canvas id="slot-timeline"></canvas>
+              <div class="slot-marker" hidden></div>
+              <div class="slot-tip" hidden>
+                <div class="slot-tip-time"></div>
+                <div class="slot-tip-price"></div>
+              </div>
+            </div>
             ${this._hasSlotOverrides() ? html`
               <div class="override-bar">
                 <span class="override-hint">${this._pendingClick ? 'Click second slot to complete range' : 'Manual overrides active'}</span>
@@ -3044,7 +3094,42 @@ class FelicityEMSCard extends LitElement {
         cursor: default;
         pointer-events: none;
       }
+      .chart-wrap {
+        position: relative;
+      }
+      .slot-marker {
+        position: absolute;
+        top: 15px;                 /* the chart's own top / bottom margins */
+        bottom: 20px;
+        box-sizing: border-box;
+        background: var(--primary-text-color);
+        opacity: 0.35;
+        pointer-events: none;
+      }
+      .slot-tip {
+        position: absolute;
+        bottom: calc(100% + 2px);  /* above the chart, so it hides no bars */
+        z-index: 2;
+        padding: 4px 12px 6px;
+        border-radius: 8px;
+        background: var(--primary-text-color);
+        color: var(--card-background-color, #fff);
+        text-align: center;
+        white-space: nowrap;
+        line-height: 1.25;
+        pointer-events: none;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+      }
+      .slot-tip-time {
+        font-size: 0.9em;
+      }
+      .slot-tip-price {
+        font-size: 1.35em;
+        font-weight: 700;
+      }
       #slot-timeline {
+        display: block;
+        touch-action: pan-y;       /* slide sideways over the prices, still scroll */
         width: 100%;
         height: 120px;
         border-radius: 6px;

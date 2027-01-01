@@ -30,14 +30,15 @@ function makeCanvas(w = 460, h = 180) {
     set(t, p, v) { t[p] = v; return true; },
   });
   return {
-    offsetWidth: w, offsetHeight: h, width: 0, height: 0, style: {},
-    getContext: () => ctx, addEventListener() {},
+    offsetWidth: w, offsetHeight: h, width: 0, height: 0, style: {}, listeners: {},
+    getContext: () => ctx, addEventListener(type, fn) { this.listeners[type] = fn; },
     getBoundingClientRect: () => ({ left: 0, top: 0 }),
   };
 }
 
 const timers = [];               // setTimeout is captured, run by runTimers()
 globalThis.setTimeout = (fn, ms) => { timers.push({ fn, ms }); return timers.length; };
+globalThis.clearTimeout = () => {};
 const runTimers = () => { for (const t of timers.splice(0)) t.fn(); };
 const flush = async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); };
 
@@ -55,8 +56,13 @@ class LitElement {
   constructor() {
     const canvas = makeCanvas();
     this._canvas = canvas;
+    const time = { textContent: "" }, price = { textContent: "" };
+    this._tip = { hidden: true, style: {}, offsetWidth: 120, time, price,
+      querySelector: (s) => (s === ".slot-tip-time" ? time : price) };
+    this._marker = { hidden: true, style: {} };
+    const own = { "#slot-timeline": canvas, ".slot-tip": this._tip, ".slot-marker": this._marker };
     this.shadowRoot = {
-      querySelector: (s) => (s === "#slot-timeline" ? canvas : { textContent: "", classList: { toggle() {} } }),
+      querySelector: (s) => (own[s] ?? { textContent: "", classList: { toggle() {} } }),
       querySelectorAll: () => [],
     };
   }
@@ -208,6 +214,32 @@ const scenarios = {
     runTimers();
     hassUpdate(card, hass, { ...states, "select.f_grid_mode": st("both") });
     return { before, overrideRightAfter, delays, overrideLater: { ...card._simOverrides }, after: chargeSlots() };
+  },
+  // Hovering (or touching) the chart shows the price of the slot under it.
+  async slot_price_hover() {
+    const states = emsStates({});
+    const schedule = states["sensor.f_schedule_status"].attributes;
+    schedule.slot_schedule_tomorrow = schedule.slot_schedule.map((s) => ({ ...s, price: -0.05 }));
+    const { card, hass } = emsCard(states);
+    const barW = (460 - 60) / SLOTS;
+    const fire = (type, x, pointerType = "mouse") =>
+      card._canvas.listeners[type]({ target: card._canvas, clientX: x, pointerType });
+    const seen = () => ({ hidden: card._tip.hidden, markerHidden: card._marker.hidden,
+      time: card._tip.time.textContent, price: card._tip.price.textContent,
+      left: parseFloat(card._tip.style.left), marker: parseFloat(card._marker.style.left) });
+    const mid = (slot) => 30 + (slot + 0.5) * barW;
+    const out = {};
+    fire("pointermove", mid(50)); out.middle = seen();
+    fire("pointermove", mid(0)); out.first = seen();
+    fire("pointermove", mid(95)); out.last = seen();
+    fire("pointermove", 10); out.onTheAxis = seen();
+    fire("pointermove", mid(50)); fire("pointerleave", mid(50)); out.left = seen();
+    fire("pointerdown", mid(50), "touch"); fire("pointerleave", mid(50), "touch"); out.fingerLifted = seen();
+    runTimers(); out.threeSecondsLater = seen();
+    card._viewTomorrow = true; card._drawSlotTimeline();
+    fire("pointermove", mid(50)); out.tomorrow = seen();
+    out.pendingClick = card._pendingClick; out.calls = hass.calls.length;
+    return out;
   },
   // Every entity unavailable: the EMS card neither throws nor draws NaN.
   async ems_all_unavailable() {

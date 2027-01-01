@@ -109,6 +109,24 @@ def test_the_grid_mode_dropdown_returns_the_card_to_the_backend_schedule(cards):
     assert r["after"] == [80, 81, 82, 83]
 
 
+def test_hovering_the_chart_shows_the_price_of_that_slot(cards):
+    """The chart's own labels are 9 px: the price under the pointer is shown large."""
+    r = cards["slot_price_hover"]
+    assert r["middle"]["hidden"] is False and r["middle"]["markerHidden"] is False
+    assert (r["middle"]["time"], r["middle"]["price"]) == ("12:30 – 12:45", "0.110 €/kWh")
+    assert (r["first"]["time"], r["first"]["price"]) == ("00:00 – 00:15", "0.100 €/kWh")
+    assert (r["last"]["time"], r["last"]["price"]) == ("23:45 – 00:00", "0.140 €/kWh")
+    # The label (120 px wide here) stays inside the 460 px chart.
+    assert r["first"]["left"] == 0 and r["last"]["left"] <= 460 - 120
+    # Nothing beside the bars, nothing after the mouse has gone.
+    assert r["onTheAxis"]["hidden"] and r["left"]["hidden"] and r["left"]["markerHidden"]
+    # A lifted finger leaves it readable for a moment.
+    assert r["fingerLifted"]["hidden"] is False and r["threeSecondsLater"]["hidden"] is True
+    assert r["tomorrow"]["price"] == "-0.050 €/kWh"
+    # Looking is not marking: no override started or sent.
+    assert r["pendingClick"] is None and r["calls"] == 0
+
+
 def test_the_ems_card_survives_every_entity_being_unavailable(cards):
     assert cards["ems_all_unavailable"]["badCanvasCalls"] == 0
 
