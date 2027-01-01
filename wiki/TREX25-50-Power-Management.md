@@ -24,7 +24,7 @@ The same rule applies to every model. Every poll the highest phase current is co
 
 | Condition | Response |
 |---|---|
-| A phase over the limit, battery charging/discharging above 1 kW | Cut the Rule 1 power in one step so the busiest phase lands at 90 % |
+| A phase over the limit, battery charging/discharging above 1 kW | Step an EV charger down first (while charging, no EV Boost), cut the Rule 1 power for the rest, in one step, so the busiest phase lands at 90 % |
 | A phase over 95 %, battery at 1 kW (or idle) | Step the EV current down / shed a load |
 | Power Level fits again while the battery runs | Back to the Power Level in one write |
 | Only part of it fits | Up to the highest whole kW that keeps every phase under 90 % (highest current of the last 2 minutes) |

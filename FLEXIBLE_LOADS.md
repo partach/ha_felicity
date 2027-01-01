@@ -114,9 +114,9 @@ watches the current on each phase against **Max Amperage Per Phase**:
 
 | Order | Action |
 |---|---|
-| **1st — battery** | When a phase is over the limit while the battery charges or discharges, the battery's power is cut **in one step** to the level that brings the busiest phase back to 90 % of the limit (never below 1 kW). |
-| **2nd — EV current** | If the battery is at its 1 kW minimum (or idle) and a phase is still above 95 %, the EV charger is stepped down one current step per poll. |
-| **3rd — switch loads off** | Still above 95 %: loads are switched off one per poll, Shed Priority 3 first, 1 last. |
+| **1st — EV current** | When a phase is over the limit while the battery charges, an EV charger with current steps on that phase goes down **in one step** to the current that is needed (at most to its lowest step). Not during an EV Boost. |
+| **2nd — battery** | What is still over is taken off the battery's power at the same moment, **in one step**, so the busiest phase lands at 90 % of the limit (never below 1 kW). During an EV Boost, or when the car cannot help, the battery is cut for all of it. |
+| **3rd — switch loads off** | Only when the battery is at its 1 kW minimum (or idle), the car at its lowest current, and a phase is still above 95 %: loads on that phase are switched off one per poll, Shed Priority 3 first, 1 last. |
 
 A switched-off load stays off for at least **5 minutes**, and then comes back
 only when its own current fits (current on its phase + its own amps ≤ 95 % of

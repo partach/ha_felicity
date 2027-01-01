@@ -153,6 +153,12 @@ SAFE_POWER_TARGET = 0.9
 #: make the limit follow it with a write every cycle.
 SAFE_POWER_ROOM_WINDOW_S = 120
 
+#: A phase over again within this long of the car stepping down: no second
+#: partial step, the car goes to its lowest current at once.  The battery was
+#: still ramping up, or the car does not follow (another phase, drawing less
+#: than its setting) — then the battery is cut for all of it 30 s later.
+EV_STEP_AGAIN_S = 120
+
 #: A price that is missing for less than this does not end a charge or a sale:
 #: a price entity is briefly unavailable when its integration reloads.  Longer
 #: than this and the inverter goes idle — price unknown means idle.
@@ -354,6 +360,8 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
         # ramped, the measured current is too low to give the same room away again.
         self._grid_draw_raised_ts = 0.0
         self._flex_load_cut_ts = 0.0  # when safe power last stepped down / shed a load
+        self._ev_stepped_down_ts = 0.0  # when safe power last lowered the EV current
+        self._battery_waiting_for_room = False  # cut, and its next raise still to come
         self._safe_power_currents: list[tuple[float, float]] = []  # (ts, busiest phase A)
         self._safe_power_currents_since = 0.0   # when that series began
         self._last_known_max_amperage: float | None = None
@@ -2228,7 +2236,8 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
                           and planned != self._flex_load_current_step
                           and self._ev_current_raise_fits(load, planned)):
                         await self._set_ev_charger_current(load, planned)
-                    self._flex_load_current_slot[load_idx] = slot_idx
+                    if not self._battery_waiting_for_room:     # else look again next poll
+                        self._flex_load_current_slot[load_idx] = slot_idx
             except Exception as err:
                 _LOGGER.error("Flex load '%s' actuation failed: %s", load.name, err)
 
@@ -2244,11 +2253,61 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
         step = self._flex_load_current_step
         if step is None or target_amps <= step:
             return True
-        if self._grid_draw_still_rising():
-            return False
+        if self._grid_draw_still_rising() or self._battery_waiting_for_room:
+            return False        # home battery first, the car after
         max_amps = self.config_entry.options.get("max_amperage_per_phase", 16)
         current = self._current_on_load_phase(load, self._last_max_grid_current or 0.0)
         return current + (target_amps - step) <= 0.95 * max_amps
+
+    async def _step_ev_down(self, load, current_amps: float, max_amps: float) -> int:
+        """Lower the charger in ONE step to what its phase needs to come back to
+        SAFE_POWER_TARGET (or to its lowest step).  Returns the amps taken off."""
+        step = self._flex_load_current_step
+        if not step or not load.current_steps:
+            return 0
+        excess = self._current_on_load_phase(load, current_amps) - max_amps * SAFE_POWER_TARGET
+        lower = [a for a in load.current_steps if a < step]
+        if excess <= 0 or not lower:
+            return 0
+        again = time.time() - self._ev_stepped_down_ts < EV_STEP_AGAIN_S
+        new_step = min(lower) if again else max(
+            (a for a in lower if step - a >= excess), default=min(lower))
+        _LOGGER.warning("Safe power: EV current %dA → %dA (grid %.1fA / %dA max)",
+                        step, new_step, current_amps, max_amps)
+        await self._set_ev_charger_current(load, new_step)
+        if self._flex_load_current_step != new_step:
+            return 0                                     # the charger did not take it
+        self._ev_stepped_down_ts = time.time()
+        return step - new_step
+
+    async def _current_after_ev_gives_way(self, current: float, max_amps: float) -> float:
+        """Step the car down before the battery is cut (maintainer, 1 Jan 2027)
+        and return the busiest phase's current as it will be once it followed.
+
+        Only while the battery CHARGES, and not during an EV Boost: then the
+        car is the urgent one and the battery gives way first.
+        """
+        if self._current_energy_state != "charging" or self.ev_boost_active:
+            return current
+        for idx, load in enumerate(self._build_flex_load_configs()):
+            if not load.is_ev_charger or not self._flex_load_states.get(idx, False):
+                continue
+            if self._current_on_load_phase(load, current) <= max_amps:
+                return current                           # not the car's phase
+            drop = await self._step_ev_down(load, current, max_amps)
+            if not drop:
+                return current
+            phases = [a for a in self._last_phase_currents or []
+                      if isinstance(a, (int, float))]
+            if load.phases != 1 or not phases:
+                return current - drop
+            # One phase gets lighter: the car's own, or the busiest when its
+            # phase is not configured.  The others still count as they are.
+            on_phase = self._current_on_load_phase(load, current)
+            i = min(range(len(phases)), key=lambda n: abs(phases[n] - on_phase))
+            phases[i] -= drop
+            return max(phases)
+        return current
 
     def _grid_draw_still_rising(self) -> bool:
         """Did the battery limit or a load go up so recently that the measured
@@ -2436,36 +2495,26 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
         """Shed flexible loads to reduce grid current.
 
         Only called once the battery power limit cannot help any more (it is
-        at its 1 kW minimum, or the battery is idle) — the battery always goes
-        first (maintainer decision, Oct 2026).  Then, one action per tick to
-        let the current settle:
-        1. EV charger: step down current
+        at its 1 kW minimum, or the battery is idle).  One action per tick:
+        1. EV charger: step down current, then wait for it to follow
         2. Binary loads: shed by priority (highest number = shed first)
         Returns True if any action was taken.
         """
         loads = self._build_flex_load_configs()
+        # A load on a phase that is not over does not help by going.
         active = [(i, ld) for i, ld in enumerate(loads)
-                  if self._flex_load_states.get(i, False)]
+                  if self._flex_load_states.get(i, False)
+                  and self._current_on_load_phase(ld, current_amps) > 0.95 * max_amps]
         if not active:
             return False
+        if time.time() - self._ev_stepped_down_ts < SAFE_POWER_SETTLE_S:
+            return True      # the charger is still following its last step
         SHED_HOLD_S = 300
 
         # Step 1: EV current step-down
-        for idx, ld in active:
-            if ld.is_ev_charger and self._flex_load_current_step:
-                steps = sorted(ld.current_steps)
-                try:
-                    pos = steps.index(self._flex_load_current_step)
-                except ValueError:
-                    pos = -1
-                if pos > 0:
-                    new_step = steps[pos - 1]
-                    _LOGGER.warning(
-                        "Safe power: EV current %dA → %dA (grid %.1fA / %dA max)",
-                        self._flex_load_current_step, new_step, current_amps, max_amps,
-                    )
-                    await self._set_ev_charger_current(ld, new_step)
-                    return True
+        for _idx, ld in active:
+            if ld.is_ev_charger and await self._step_ev_down(ld, current_amps, max_amps):
+                return True
 
         # Step 2: Shed binary loads (3=least important → shed first, 1=most important → shed last)
         # During EV boost, don't shed the EV charger — it's user-requested
@@ -3359,7 +3408,8 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
         # from 80 % of the limit.)
         safe_level = base_level
         settling = (not user_level_changed
-                    and time.time() - self._safe_power_cut_ts < SAFE_POWER_SETTLE_S)
+                    and time.time() - max(self._safe_power_cut_ts, self._ev_stepped_down_ts)
+                    < SAFE_POWER_SETTLE_S)
         phases = INVERTER_PHASES.get(self.inverter_model, 3)
         amps_per_kw = 1.0 / (0.230 * phases)        # one battery kW, per phase
         current = max_current or 0.0
@@ -3383,6 +3433,7 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
                         "High current %.1fA (max %.0fA) — battery idle and no "
                         "flexible load left to shed", current, max_amperage)
             self._safe_power_currents = []
+            self._battery_waiting_for_room = False
             self.safe_max_power = user_level
             return user_level
 
@@ -3400,16 +3451,23 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
             _LOGGER.debug("Safe power: waiting for the inverter to follow level %d "
                           "(%.1fA now)", base_level, current)
         elif current > max_amperage and base_level > 1:
-            # ORDER (maintainer decision, Oct 2026): the battery power limit
-            # first, in ONE step, to the level that brings the busiest phase
-            # to SAFE_POWER_TARGET of the limit; a 3-phase inverter's cut is
-            # shared over its phases.
-            excess_a = current - max_amperage * SAFE_POWER_TARGET
-            cut_kw = max(1, math.ceil(excess_a / amps_per_kw))
-            safe_level = max(1, base_level - cut_kw)
-            _LOGGER.warning("High current %.1fA (max %.0fA) — cutting battery power "
-                            "%d kW to level %d", current, max_amperage,
-                            base_level - safe_level, safe_level)
+            # ORDER (maintainer decision, 1 Jan 2027): a car with current steps
+            # gives way first; what is then still over comes off the battery in
+            # the SAME poll, in one step, to the level that brings the busiest
+            # phase to SAFE_POWER_TARGET of the limit (a 3-phase inverter's cut
+            # is shared over its phases).  Loads are switched off last.
+            try:
+                expected = await self._current_after_ev_gives_way(current, max_amperage)
+            except Exception as err:
+                _LOGGER.error("Stepping the EV down failed (non-fatal): %s", err)
+                expected = current
+            excess_a = expected - max_amperage * SAFE_POWER_TARGET
+            if excess_a > 0:
+                cut_kw = max(1, math.ceil(excess_a / amps_per_kw))
+                safe_level = max(1, base_level - cut_kw)
+                _LOGGER.warning("High current %.1fA (max %.0fA) — cutting battery power "
+                                "%d kW to level %d", current, max_amperage,
+                                base_level - safe_level, safe_level)
         elif current > max_amperage * 0.95 and base_level <= 1:
             # Flexible loads only when the battery cannot help: it is at its
             # 1 kW minimum (idle is handled above).
@@ -3456,6 +3514,12 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
                               "staying at %d", current, user_level, base_level)
         else:
             _LOGGER.debug("Current %.1fA — Power Level %d", current, base_level)
+
+        # The car may take room only once the battery has what it can get: room
+        # in the current of NOW is the battery's next raise, still being measured.
+        self._battery_waiting_for_room = safe_level < user_level and (
+            recent is None
+            or math.floor((max_amperage * SAFE_POWER_TARGET - current) / amps_per_kw) >= 1)
 
         # --- 6. Write if level changed OR user explicitly changed power_level ---
         if safe_level != base_level or user_level_changed:
