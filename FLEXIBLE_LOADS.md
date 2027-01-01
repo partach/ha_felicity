@@ -122,7 +122,10 @@ A switched-off load stays off for at least **5 minutes**, and then comes back
 only when its own current fits (current on its phase + its own amps ≤ 95 % of
 the limit); otherwise it checks again every minute.  A load that fits comes
 back before the battery's power is raised.  The battery's power goes back to
-your **Power Level** in one step as soon as that fits again.  While the battery
+your **Power Level** in one step as soon as that fits again.  While it does not
+fit (a car charging on the same phase), the battery gets the highest power that
+keeps every phase under 90 % of the limit, based on the highest current of the
+last two minutes; the car keeps its lower current.  While the battery
 is idle, its power setting is not touched.
 
 ---

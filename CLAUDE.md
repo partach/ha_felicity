@@ -65,7 +65,10 @@ maintainer makes a new decision, add it here in the same commit.
 - **Safe power: battery power first, flexible loads second** (Oct 2026).
 - **Rule 1 power is written only when a phase is over `max_amperage_per_phase`;
   otherwise it stays at the user's Power Level** (23 Oct 2026); one-step cut;
-  nothing written while the battery is idle (24 Oct 2026).
+  nothing written while the battery is idle (24 Oct 2026).  **While the Power
+  Level does not fit, the battery gets the highest level that does** (1 Jan
+  2027, "the battery has precedence": the limit had stayed at 1 kW beside a car
+  at 6 A with L2 at 10 A — 8w).
 - **`grid_mode = off` writes nothing to the inverter** (8c).
 - **Anti-conflict guard: the 5-minute hold stays, but only where idle helps**
   (6 Nov 2026, issue #239, option A chosen over a setting): when going idle
@@ -223,7 +226,7 @@ this rule exists to prevent — don't.
 
 ### Before Concluding Any Work
 
-- Run `python -m pytest tests/` (must stay green; currently **1268**: 1265 pass + 3 documented skips; ~2.5 min serial, most of it the replays; `-n auto` ~40 s; 13 of them run the cards in Node and skip without it) — the whole
+- Run `python -m pytest tests/` (must stay green; currently **1271**: 1268 pass + 3 documented skips; ~2.5 min serial, most of it the replays; `-n auto` ~40 s; 13 of them run the cards in Node and skip without it) — the whole
   directory, not just `test_ems.py`.  A broken harness once stopped
   `test_coordinator.py` collecting entirely while the rest still said "passed";
   `tests/test_harness_integrity.py` now guards against that, but only if you run it.
@@ -1818,7 +1821,7 @@ goes back to the Power Level as soon as that level fits again** (Known Issues
 |---|---|
 | A phase > 100 % of max_amperage, battery charging/discharging above 1 kW | Cut battery power in ONE step so the busiest phase lands at `SAFE_POWER_TARGET` (90 %): `ceil((I − 0.9·Imax) × 0.230 × phases)` kW, min 1 kW |
 | A phase > 95 % of max_amperage, battery at its 1 kW minimum (or idle) | Step EV current down / shed loads |
-| Below the Power Level, battery charging/discharging | Back to the Power Level in one write when `I + (level gap) × 1000/(230 × phases)` ≤ 90 %; a shed load that fits returns first |
+| Below the Power Level, battery charging/discharging | Back to the Power Level in one write when `I + (level gap) × 1000/(230 × phases)` ≤ 90 %; else up to the highest whole kW that fits, sized on the highest current of 120 s (8w); a shed load that fits returns first |
 | Battery idle (EMS on) | **Nothing written** — no sync, no restore; loads may still be shed above 95 %.  The next charge/discharge transition writes the Power Level (24 Oct 2026, 8n) |
 | Within `SAFE_POWER_SETTLE_S` (30 s) of a CUT | Nothing: the inverter is still ramping down, the reading is stale-high |
 | Anything else | Nothing written |
@@ -4071,6 +4074,33 @@ or evidence:**
   own pymodbus in the same interpreter, so a bound here can only break
   loading).
 
+### 8w. The battery stayed at 1 kW beside a charging car — FIXED (1 Jan 2027)
+
+Maintainer's install: car and battery charging together, the charger down at
+6 A, the battery at 1 kW, L2 at 10 A — and it stayed there.  Since 8n the limit
+only ever returned to the FULL Power Level (10 + 7 × 1.45 A > 16.2), nothing in
+between.  Now, when the Power Level does not fit, `_check_safe_power` raises to
+the highest whole kW that keeps the busiest phase ≤ 90 %.  Three things keep
+the see-saw of 8n away:
+- the raise is sized on the HIGHEST current of `SAFE_POWER_ROOM_WINDOW_S`
+  (120 s; `_highest_recent_current`), so a cycling load is not followed;
+- that series restarts after a cut, a raise and a load step-down / shed
+  (+30 s), whose first readings are still the old, high ones;
+- `_grid_draw_still_rising`: for 30 s after the battery limit or a load went
+  up, nothing else may take the room (battery, EV current raise, shed load's
+  return) — the reading does not show the raise yet.  A cut is still immediate.
+The return to the full Power Level stays immediate when it fits (23 Oct rule).
+
+**Not changed, and the maintainer's call:** on the way DOWN the battery still
+gives way first (Oct 2026 decision), so with a charger that reacts at once the
+balance ends at 13 A for the car and 1 kW for the battery (L2 16.8 A of 18, no
+room left).  And the EV is stepped down every poll on a reading from before
+the last step: 16 → 6 A in 20 s where one step was enough, and a charger
+slower than ~25 s is switched off.  Pinned by
+`test_the_battery_takes_the_room_left_beside_the_car`,
+`test_the_raised_battery_does_not_follow_a_cycling_load` (replay, mutation-
+checked; the harness gained `switched_lag_s`).
+
 ### 9. `working_mode` (4353) is a STATUS register, not a settable mode — FIXED
 TREX-5/10 register 4353 ("Working Mode": Power On / Standby / Bypass /
 Off-grid / Fault / Line / PV Charge) is the inverter's **running-status
@@ -4656,7 +4686,7 @@ in the solver (loads as decision variables, not just overlays).
 
 ## Testing
 
-Tests are in `tests/` (**1268 tests**: 1265 pass, 3 skip — the card-contract exemptions for the two monitor-only models; 1,379 of the former total were `test_planner.py`, removed with the exact planner). `test_ems.py` (355) imports `ems.py` directly — bypassing HA dependencies — and tests the pure scheduling functions. `test_coordinator.py` and `test_select.py` load their HA-dependent modules against the stubs in `tests/conftest.py`. Install with `pip install -r requirements-test.txt`; **Home Assistant is deliberately NOT a test dependency**.
+Tests are in `tests/` (**1271 tests**: 1268 pass, 3 skip — the card-contract exemptions for the two monitor-only models; 1,379 of the former total were `test_planner.py`, removed with the exact planner). `test_ems.py` (355) imports `ems.py` directly — bypassing HA dependencies — and tests the pure scheduling functions. `test_coordinator.py` and `test_select.py` load their HA-dependent modules against the stubs in `tests/conftest.py`. Install with `pip install -r requirements-test.txt`; **Home Assistant is deliberately NOT a test dependency**.
 
 ```bash
 # Run all tests
@@ -4806,7 +4836,7 @@ the free Actions minutes ran out).**  Both workflows (`ci.yml`,
   merges untested.  `manifest.json` is deliberately NOT ignored
   (`test_milp_solver_install` reads it; hassfest checks it).
 CI also caches pip, installs once, runs pytest with **`-n auto`**
-(pytest-xdist, in `requirements-test.txt`: same 1265 + 3, ~2.5 min → ~40 s on
+(pytest-xdist, in `requirements-test.txt`: same 1268 + 3, ~2.5 min → ~40 s on
 four cores), and has no setup-node step (the runner ships Node; there is no
 package.json).  A docs-only PR gets no CI run — if branch protection ever
 requires these checks, such a PR waits for them.

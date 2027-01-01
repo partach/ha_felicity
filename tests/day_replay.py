@@ -593,6 +593,7 @@ class DayReplay:
     # {switch entity: current entity}: the load then draws amps x 230 V as set
     # through its current entity (an EV charger), not its rated kW.
     current_entities: dict = field(default_factory=dict)
+    switched_lag_s: float = 0.0              # a charger takes this long to follow a new current
     honour_rule_dates: bool = True
     house_on_output: bool = True             # False: the house is on the grid side (#239)
     l1_load_kw: callable = lambda t: 0.0     # a single-phase house load on L1 (an oven)
@@ -600,6 +601,7 @@ class DayReplay:
     # a Home Assistant restart: what the first one saved, the second one loads.
     storage: dict = field(default_factory=dict)
     ticks: list[Tick] = field(default_factory=list)
+    _amps_seen: dict = field(default_factory=dict)       # {switch: [(when, amps asked for)]}
 
     def __post_init__(self):
         self.clock = FakeClock(self.start)
@@ -627,6 +629,13 @@ class DayReplay:
 
     def _load_kw(self, switch: str, rated_kw: float) -> float:
         amps = self.hass.numbers.get(self.current_entities.get(switch, ""))
+        if self.switched_lag_s and amps is not None:
+            seen = self._amps_seen.setdefault(switch, [(self.clock.now, amps)])
+            if seen[-1][1] != amps:
+                seen.append((self.clock.now, amps))
+            amps = next((a for at, a in reversed(seen)
+                         if (self.clock.now - at).total_seconds() >= self.switched_lag_s),
+                        seen[0][1])
         return rated_kw if amps is None else amps * 0.23
 
     # -- what the card's set_slot_overrides service does --------------------

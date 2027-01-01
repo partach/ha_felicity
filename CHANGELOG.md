@@ -2,6 +2,13 @@
 
 ### [Unreleased]
 
+- **The battery no longer stays at 1 kW while the car charges.** After Safe
+  Power had cut the battery, its power went back only when your full Power
+  Level fitted. With a car on the same phase it never did, so the battery
+  stayed at the minimum with most of the phase unused. It now gets the highest
+  power that keeps every phase under 90 % of your limit, sized on the highest
+  current of the last two minutes.
+
 ### [1.4.1] - 2026-12-30
 
 - **"Discharge to make room for negative prices" could make the EMS buy at

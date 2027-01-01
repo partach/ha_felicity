@@ -15,13 +15,14 @@ The HA_Felicity integration includes power management ("Safe Power") to prevent 
 
 ## The Rule
 
-**The Rule 1 power stays at your Power Level. It is written only when a phase is over Max Amperage Per Phase, and goes back to the Power Level as soon as that fits again.**
+**The Rule 1 power stays at your Power Level. It is written only when a phase is over Max Amperage Per Phase, and goes back to the Power Level as soon as that fits again. While it does not fit, the battery gets the highest power that does.**
 
 | Grid Condition | Response |
 |---|---|
 | **A phase over the limit**, battery charging/discharging above 1 kW | Cut the battery power **in one step** so the busiest phase lands at 90 % of the limit |
 | **A phase over 95 %**, battery already at its 1 kW minimum (or idle) | Step the EV charger current down, or switch off a flexible load |
 | Battery below the Power Level and **the full Power Level fits again** (busiest phase + the restored power stays ≤ 90 %) | Back to the Power Level in one write |
+| Battery below the Power Level and only **part of it fits** | Up to the highest whole kW that keeps the busiest phase ≤ 90 %, based on the highest current of the last 2 minutes |
 | Battery idle | **Nothing written** — the limit has no effect while idle. The next charge or discharge starts at your Power Level. |
 | Within **30 s of a cut** | Nothing — the inverter is still ramping down, so the current it reports is from before the cut |
 | Anything else | Nothing is written |
@@ -54,9 +55,9 @@ A load switched off by Safe Power is **held off for at least 5 minutes**. After 
 
 ### Recovery
 
-Recovery runs in reverse: a shed load that fits comes back first, then the battery returns to its Power Level once that fits.
+Recovery runs in reverse: a shed load that fits comes back first, then the battery returns to its Power Level once that fits — or to the highest power that fits.
 
-**Consequence on a tight connection**: during a charge slot with the EV charging, the battery is cut first, then the EV is shed; the battery then returns to its Power Level, and the EV waits until there is room for it (typically when the charge ends).
+**Consequence on a tight connection**: during a charge slot with the EV charging, the battery is cut first, then the EV is stepped down (or switched off). The battery then takes the room that is left — its full Power Level if the EV is off — and the EV waits for more until there is room for it (typically when the charge ends).
 
 ### EV Boost Protection
 
@@ -84,7 +85,8 @@ A phase over 95 % and battery at 1 kW?
   ▼
 Battery below Power Level?
   │ yes ──▶ a shed load that fits returns first;
-  │         otherwise back to Power Level if it fits
+  │         otherwise back to Power Level if it fits,
+  │         else up to the highest power that fits
   │ no
   ▼
 Nothing written

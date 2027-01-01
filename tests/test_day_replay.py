@@ -694,6 +694,55 @@ async def test_battery_power_is_cut_before_any_load_is_shed():
     assert "charge" in r.inverter_actions(day(D, 12), day(D, 13))
 
 
+def _car_beside_the_battery(model=TREX_10, load_kw=lambda _t: 1.6):
+    """8 kW charge + a stepped 16 A charger on L2 that follows a new current
+    20 s late: the battery is cut to 1 kW, the charger ends at 6 A, and L2
+    carries only ~10 A of 18."""
+    r = _replay(model, options={**AUTO, **EV_OPTIONS, "flexible_load_1_phase": "L2",
+                                "flexible_load_1_current_entity": "number.phoenix_current",
+                                "flexible_load_1_current_steps": "6,10,13,16"},
+                capacity_kwh=60.0, soc=30.0, start=day(D, 11, 59), prices_for=DUCK,
+                load_kw=load_kw, switched_loads={EV: 3.7},
+                current_entities={EV: "number.phoenix_current"})
+    r.switched_lag_s = 20
+    r.inverter.power_lag_s = 15
+    r.coordinator.set_slot_overrides({"today": {slot(12, m): "charge" for m in (0, 15, 30, 45)},
+                                      "tomorrow": {}})
+    return r
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", [TREX_10, TREX_25])
+async def test_the_battery_takes_the_room_left_beside_the_car(model):
+    """Maintainer, 1 Jan 2027: car at 6 A, battery held at 1 kW, L2 at 10 A.
+    The limit only ever went back to the FULL Power Level, which did not fit.
+    The home battery goes first: it gets what fits under 90 % of the limit."""
+    r = _car_beside_the_battery(model)
+    await r.run_until(day(D, 12, 40), step_s=10)
+    _chart(r, f"battery_takes_the_room_beside_the_car_{model[:9]}")
+
+    unit = 1000 if model == TREX_10 else 10
+    levels = [v // unit for _, v in r.writes_after("econ_rule_1_power", day(D, 11, 59))]
+    assert levels[-2:] == [1, 5], levels                      # one raise, not a staircase
+    assert r.hass.numbers["number.phoenix_current"] == 6      # the car does not take it back
+    assert r.hass.switch_on[EV] is True
+    later = [t.max_amps for t in r.ticks if t.at >= day(D, 12, 5)]
+    assert 14.0 < min(later) and max(later) <= 18.0 * 0.9, (min(later), max(later), levels)
+
+
+@pytest.mark.asyncio
+async def test_the_raised_battery_does_not_follow_a_cycling_load():
+    """A 4.5 kW heater on for 30 s of every minute: the raise is sized on the
+    highest current of the last two minutes, so the limit is not cut and raised
+    again every cycle."""
+    r = _car_beside_the_battery(load_kw=lambda t: 1.6 + (4.5 if t.second < 30 else 0.0))
+    await r.run_until(day(D, 12, 40), step_s=10)
+
+    writes = r.writes_after("econ_rule_1_power", day(D, 12, 1))
+    assert len(writes) <= 1, writes
+    assert max(t.max_amps for t in r.ticks if t.at >= day(D, 12, 2)) <= 18.0
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", [TREX_10, TREX_25])
 async def test_battery_power_is_cut_in_one_step(model):

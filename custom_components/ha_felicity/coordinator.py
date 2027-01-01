@@ -146,6 +146,13 @@ ANTICONFLICT_NO_COVER_EVIDENCE = 2
 # load that moves, without cutting before the limit is actually exceeded.
 SAFE_POWER_TARGET = 0.9
 
+#: While the full Power Level does not fit, the battery gets the highest level
+#: that does (maintainer, 1 Jan 2027: a cut battery stayed at 1 kW beside a car
+#: at 6 A with L2 at 10 A of 18).  Sized on the HIGHEST current of this many
+#: seconds, so a load that switches on and off (a hob, a heat pump) does not
+#: make the limit follow it with a write every cycle.
+SAFE_POWER_ROOM_WINDOW_S = 120
+
 #: A price that is missing for less than this does not end a charge or a sale:
 #: a price entity is briefly unavailable when its integration reloads.  Longer
 #: than this and the inverter goes idle — price unknown means idle.
@@ -343,6 +350,12 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
         self.price_threshold: float | None = None
         self.safe_max_power = 0 # used in setting rule 1 power checks toward max amperage
         self._safe_power_cut_ts = 0.0  # when safe power last cut the rule-1 power
+        # When the battery limit or a flexible load last went UP: until it has
+        # ramped, the measured current is too low to give the same room away again.
+        self._grid_draw_raised_ts = 0.0
+        self._flex_load_cut_ts = 0.0  # when safe power last stepped down / shed a load
+        self._safe_power_currents: list[tuple[float, float]] = []  # (ts, busiest phase A)
+        self._safe_power_currents_since = 0.0   # when that series began
         self._last_known_max_amperage: float | None = None
         self.battery_soc: float | None = None  # resolved SOC (type-specific)
         # SOC history: {slot_index: soc_pct} for past slots today
@@ -2231,9 +2244,29 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
         step = self._flex_load_current_step
         if step is None or target_amps <= step:
             return True
+        if self._grid_draw_still_rising():
+            return False
         max_amps = self.config_entry.options.get("max_amperage_per_phase", 16)
         current = self._current_on_load_phase(load, self._last_max_grid_current or 0.0)
         return current + (target_amps - step) <= 0.95 * max_amps
+
+    def _grid_draw_still_rising(self) -> bool:
+        """Did the battery limit or a load go up so recently that the measured
+        current does not show it yet?  Room read now may already be given away."""
+        return time.time() - self._grid_draw_raised_ts < SAFE_POWER_SETTLE_S
+
+    def _highest_recent_current(self, current: float) -> float | None:
+        """The highest phase current of the last SAFE_POWER_ROOM_WINDOW_S, or
+        None while that long has not been measured since the last change."""
+        now = time.time()
+        if not self._safe_power_currents:
+            self._safe_power_currents_since = now
+        self._safe_power_currents = [
+            (ts, amps) for ts, amps in self._safe_power_currents
+            if now - ts <= SAFE_POWER_ROOM_WINDOW_S] + [(now, current)]
+        if now - self._safe_power_currents_since < SAFE_POWER_ROOM_WINDOW_S:
+            return None
+        return max(amps for _ts, amps in self._safe_power_currents)
 
     def _shed_load_waiting_to_fit(self, current: float, max_amps: float) -> bool:
         """Is a load that safe power shed waiting, and would it fit right now?"""
@@ -2280,7 +2313,7 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
         until = self._flex_load_shed_until.get(load_idx)
         if until is None:
             return True
-        if time.time() < until:
+        if time.time() < until or self._grid_draw_still_rising():
             return False
         max_amps = self.config_entry.options.get("max_amperage_per_phase", 16)
         load_amps = load.rated_power_kw * 1000.0 / (max(1, load.voltage) * max(1, load.phases))
@@ -2310,6 +2343,8 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
                 domain, service, {"entity_id": load.switch_entity}
             )
             self._flex_load_states[load_idx] = turn_on
+            if turn_on:
+                self._grid_draw_raised_ts = time.time()
             _LOGGER.info(
                 "Flex load '%s': %s via %s",
                 load.name, service, load.switch_entity,
@@ -2352,6 +2387,8 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
                     domain, "set_value",
                     {"entity_id": load.current_entity, "value": step},
                 )
+            if step > (self._flex_load_current_step or 0):
+                self._grid_draw_raised_ts = time.time()
             self._flex_load_current_step = step
             _LOGGER.info("EV charger current → %dA via %s", step, load.current_entity)
         except Exception as err:
@@ -3345,8 +3382,16 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
                     _LOGGER.warning(
                         "High current %.1fA (max %.0fA) — battery idle and no "
                         "flexible load left to shed", current, max_amperage)
+            self._safe_power_currents = []
             self.safe_max_power = user_level
             return user_level
+
+        if (settling or self._grid_draw_still_rising() or base_level >= user_level
+                or time.time() - self._flex_load_cut_ts < SAFE_POWER_SETTLE_S):
+            self._safe_power_currents = []       # not (yet) the current to plan on
+            recent = None
+        else:
+            recent = self._highest_recent_current(current)
 
         if settling:
             # The inverter is still moving down to the last cut: the current
@@ -3373,23 +3418,39 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
             except Exception as err:
                 _LOGGER.error("Load shedding failed (non-fatal): %s", err)
                 load_shed = False
-            if not load_shed:
+            if load_shed:
+                self._flex_load_cut_ts = time.time()
+            else:
                 _LOGGER.warning(
                     "High current %.1fA (max %.0fA) — battery power at its minimum "
                     "and no flexible load left to shed", current, max_amperage)
         elif base_level < user_level:
             # Back to the Power Level in one write once it fits: the busiest
-            # phase would carry the measured current plus the restored kW.  A
-            # shed load that fits returns first.
+            # phase would carry the measured current plus the restored kW.
+            # While it does not fit, to the highest level that does: the home
+            # battery goes before the car (maintainer, 1 Jan 2027).  A shed
+            # load that fits returns first.
+            room_kw = 0
+            if recent is not None:
+                room_kw = math.floor((max_amperage * SAFE_POWER_TARGET - recent)
+                                     / amps_per_kw)
             fits = (current + (user_level - base_level) * amps_per_kw
                     <= max_amperage * SAFE_POWER_TARGET)
             if self._shed_load_waiting_to_fit(current, max_amperage):
                 _LOGGER.debug("Current %.1fA — a shed load returns first; "
                               "battery stays at level %d", current, base_level)
+            elif self._grid_draw_still_rising():
+                _LOGGER.debug("Current %.1fA — waiting for the last raise to show "
+                              "(level %d)", current, base_level)
             elif fits:
                 safe_level = user_level
                 _LOGGER.info("Current %.1fA — Power Level %d fits again (was %d)",
                              current, user_level, base_level)
+            elif room_kw >= 1:
+                safe_level = min(user_level, base_level + room_kw)
+                _LOGGER.info("Current at most %.1fA for %ds — Power Level %d does not "
+                             "fit, raising battery power %d → %d kW", recent,
+                             SAFE_POWER_ROOM_WINDOW_S, user_level, base_level, safe_level)
             else:
                 _LOGGER.debug("Current %.1fA — Power Level %d would not fit; "
                               "staying at %d", current, user_level, base_level)
@@ -3414,6 +3475,8 @@ class HA_FelicityCoordinator(DataUpdateCoordinator):
             if written:
                 if safe_level < base_level:
                     self._safe_power_cut_ts = time.time()
+                elif safe_level > base_level:
+                    self._grid_draw_raised_ts = time.time()
                 self.safe_max_power = safe_level
             else:
                 _LOGGER.warning(
