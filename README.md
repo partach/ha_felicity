@@ -1,9 +1,10 @@
 # HA-Felicity (Modbus)
+<!-- ha-marketplace:exclude-start -->
 [![Home Assistant](https://img.shields.io/badge/Home_Assistant-00A1DF?style=flat-square&logo=home-assistant&logoColor=white)](https://www.home-assistant.io)
-[![HACS](https://img.shields.io/badge/HACS-Default-41BDF5?style=flat-square)](https://hacs.xyz)
-[![HACS Action](https://img.shields.io/github/actions/workflow/status/partach/ha_felicity/validate-hacs.yml?label=HACS%20Action&style=flat-square)](https://github.com/partach/ha_felicity/actions)
-[![License](https://img.shields.io/github/license/partach/ha_felicity?color=ffca28&style=flat-square)](https://github.com/partach/ha_felicity/blob/main/LICENSE)
-[![HACS validated](https://img.shields.io/badge/HACS-validated-41BDF5?style=flat-square)](https://github.com/hacs/integration)
+[![Marketplace](https://img.shields.io/badge/Marketplace-available-41BDF5?style=flat-square)](https://my.home-assistant.io/redirect/hacs_repository/?owner=partach&repository=ha_felicity&category=integration)
+[![Validation](https://img.shields.io/github/actions/workflow/status/partach/ha_felicity/validate-hacs.yml?label=validation&style=flat-square)](https://github.com/partach/ha_felicity/actions)
+[![License](https://img.shields.io/github/license/partach/ha_felicity?color=ffca28&style=flat-square)](https://github.com/partach/ha_felicity/blob/main/LICENSE.txt)
+<!-- ha-marketplace:exclude-end -->
 
 Felicity inverter home assistant integration for easy setup and use of the device (via [Modbus](https://www.se.com/us/en/faqs/FA168406/)).
 Additionally includes a full Energy Management System to Buy and Sell electricity on the best moments and guards maximum power use to save guard against overcurrent.
@@ -70,14 +71,27 @@ Every scaling fix so far came from a user's register dump. If your model is prov
 - EMS dashboard card with interactive price chart, SOC trajectory, and live slider preview
 
 ## Installation
-Options:
-1. Install via HACS
-   * This integration including the card <a href="https://my.home-assistant.io/redirect/hacs_repository/?owner=partach&repository=ha_felicity"><img src="https://my.home-assistant.io/badges/hacs_repository.svg" alt="Open in HACS" width="150" height="75"></a>
-    * After HA reboot (Needed for new integrations): choose 'add integration' (in devices and services) and choose `ha_felicity` in the list.
-2. Install manually:
-   * The integration: In UI go to `HACS`--> `custom repositories` --> `Repo`: partach/ha_felicity, `Type`: Integration
-   * After HA reboot (Needed for new integrations): choose 'add integration' (in devices and services) and choose `ha_felicity` in the list.
-     
+<!-- ha-marketplace:exclude-start -->
+<!-- The hacs_repository link opens the Marketplace on Home Assistant 2026.11 and newer, and HACS on older versions. -->
+[![Open your Home Assistant instance and open this repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=partach&repository=ha_felicity&category=integration)
+
+**Home Assistant 2026.11 or newer (Marketplace)** — HACS is now built into Home Assistant as the Marketplace; there is nothing extra to install first.
+1. Use the button above, or go to **Settings → Marketplace** (administrators only) and search for `ha_felicity`.
+2. Open the repository, select **Install**, check the version and select **Install** again.
+
+If you cannot find it in the Marketplace: select **Add from link** (top right), enter `partach/ha_felicity` and select **Add**. Adding a repository this way needs a GitHub account.
+
+**Home Assistant 2026.10 or older (HACS)** — keep using HACS: the same button opens this repository there, or search for `ha_felicity` in HACS and download it.
+
+Already installed it with HACS? It stays installed and keeps getting updates in the Marketplace after you upgrade Home Assistant.
+<!-- ha-marketplace:exclude-end -->
+
+After installing:
+1. Restart Home Assistant if it asks for it, or if `ha_felicity` is not in the list in the next step.
+2. Go to **Settings → Devices & services → Add integration** and choose `ha_felicity`.
+
+After every update, restart Home Assistant to apply it.
+
 Let the install config of the integration guide you as it asks you for the needed data.
 
 ## Serial and TCP (Wired and Wireless)
@@ -125,7 +139,7 @@ Tip: give the gateway a fixed IP (a DHCP reservation in the router) so it does n
 ## Configuration
 After successfull install the integration can be configured at any time with a few settings. See picture on top for location of the gear icon
 - Update interval (the frequency of refresh of data). For the T-REX 5-10k models keep it on 10 sec minimum due to small baud rate.
-- Setting up Nordpool (For energy prices). Use the HACS version, NOT the default version. (HACS version has 15 min slot information). You need to setup Nordpool for your energy supplier, see the web for examples.
+- Setting up Nordpool (For energy prices). Use the [Nordpool integration from the Marketplace](https://github.com/custom-components/nordpool) (HACS on Home Assistant 2026.10 or older), NOT the one built into Home Assistant. (The Marketplace version has 15 min slot information). You need to setup Nordpool for your energy supplier, see the web for examples.
 - Solar Forecast for today and tomorrow. Install an integration that predicts solar power. It should support a Today and Tomorrow sensor showing total expected amount (you need to configure the solar forecast right).
 - Monetary override. If you use Nordpool (recommended) leave this empty! Nordpool is supported by default but also other monetary integrations as Tibber. The format is that it needs a sensor with attributes about min, max, avg price
 If you want use Tibber enter in the override fied: `sensor.tibber_electricity_price` where electricity_price is the sensor with attributes (avg, min, max) and 'tibber' how you named the integration.
@@ -153,7 +167,7 @@ The integration includes a full Energy Management System that optimizes battery 
  * Settings affected differ per model selected during installation (5/10K series or 25/50K series).
 
 During setup or via configuration (gear symbol in hub/device overview) you add a Monetary integration.
-Nordpool (HACS version, not the default) and Tibber are tested to work. See their respective documentation for setup.
+Nordpool (the Marketplace version, not the one built into Home Assistant) and Tibber are tested to work. See their respective documentation for setup.
 
 ### Core Settings
 
@@ -293,7 +307,7 @@ During a boost, the EV charger is forced on at maximum current regardless of the
 The EMS card shows a cyan banner with a countdown when a boost is active.
 
 ## Using the cards
-After installation of the integration you need to first reboot HA.
+After installing the integration, restart Home Assistant first.
 The cards will be automatically installed and registered by the integration on start up.
 To use the card in your dashboard, go to you dashboard, edit, choose `Add card`.
 They can be found at the bottom of the list.

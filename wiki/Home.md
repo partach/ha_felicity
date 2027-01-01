@@ -49,12 +49,12 @@ Felicity inverter Home Assistant integration for easy setup and use of the devic
 
 ## Installation
 
-1. **Via HACS** (recommended): Search for "ha_felicity" or use the HACS repository link.
-2. **Manual**: HACS → Custom repositories → Repo: `partach/ha_felicity`, Type: Integration.
+1. **Home Assistant 2026.11 or newer**: **Settings → Marketplace**, search for `ha_felicity` (or use [this link](https://my.home-assistant.io/redirect/hacs_repository/?owner=partach&repository=ha_felicity&category=integration)), then **Install**. Not found? Use **Add from link** with `partach/ha_felicity` (needs a GitHub account).
+2. **Home Assistant 2026.10 or older**: search for `ha_felicity` in HACS and download it.
 
-After installation, reboot HA and add the integration via Devices & Services.
+After installation, restart Home Assistant and add the integration via Devices & Services.
 
-HACS installs **released versions** (tags). A fix merged on GitHub reaches you only once a new release is published.
+The Marketplace (and HACS) installs **released versions**. A fix merged on GitHub reaches you only once a new release is published.
 
 ## Configuration
 

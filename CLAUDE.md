@@ -2546,10 +2546,21 @@ _transition_to_state(new_state):
 
 ---
 
-### Releasing — HACS installs from TAGS, not from `main`
+### Releasing — the Marketplace (and HACS) installs RELEASES, not `main`
 
-`hacs.json` has `zip_release: false`, so HACS offers users the repository's
-**release tags**.  Merging to `main` ships nothing.  `manifest.json` version and
+Since Home Assistant 2026.11 HACS is built in as the **Marketplace**
+(Settings → Marketplace); HACS itself only exists on 2026.10 and older.  Both
+read the same `hacs.json` and the same catalog (`hacs/default`, which lists
+`partach/ha_felicity`), and validation is still `hacs/action`.  The README's
+install button deliberately uses the older `hacs_repository` My link: it opens
+the Marketplace on 2026.11+ and HACS before, while `marketplace_repository`
+exists from 2026.11 only.  The README parts between
+`<!-- ha-marketplace:exclude-start -->` and `…exclude-end -->` are left out of
+the Marketplace page (HA 2026.12+).  Source: contributors.home-assistant.io/marketplace.
+A release must be a **published GitHub release; a tag alone is not enough**.
+
+`hacs.json` has `zip_release: false`, so users are offered the repository's
+**releases**.  Merging to `main` ships nothing.  `manifest.json` version and
 the newest tag drift apart constantly — at the time of writing `main` is on
 **1.3.11** while the newest tag is **v1.3.9**, i.e. two versions of merged work
 that no user can install.  When someone says "the customer can't select the new
