@@ -53,7 +53,7 @@ What usually fixes it: RS485 wiring and termination, and the gateway settings. S
 3. **Consumption profile** chip — a wrong profile gives a wrong plan.
 4. **Rule 1 window** banner — the inverter ignores a rule outside its window.
 5. History of `energy_state` and the **Rule 1 Power** entity: was it charging, and at what power? A low Rule 1 power means Safe Power cut it (see [Power Management Basics](Power-Management-Basics)).
-6. Is your installed version the latest release? HACS installs releases (tags), not the newest code on GitHub.
+6. Is your installed version the latest release? The Marketplace (and HACS) installs releases, not the newest code on GitHub.
 7. `schedule_status` → `input_sources.price_reference`: this week's average price. Empty for the first 3 days after an update unless HA's statistics of your price entity could rebuild it — until then a cheap day only buys what the plan needs.
 
 ## MILP will not load
